@@ -1,0 +1,25 @@
+{
+  "images": [
+    {
+      "filename": "FileTypeIconPython_universal.svg",
+      "idiom": "universal"
+    },
+    {
+      "filename": "FileTypeIconPython_universal_dark.svg",
+      "idiom": "universal",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
+    }
+  ],
+  "info": {
+    "author": "xcode",
+    "version": 1
+  },
+  "properties": {
+    "preserves-vector-representation": true
+  }
+}

@@ -68,8 +68,7 @@ struct SidebarDrawerView: View {
                 Button {
                     onClose()
                 } label: {
-                    Image(systemName: "sidebar.left")
-                        .font(.system(size: 17))
+                    ClaudeIconView(asset: "anthropicon_sidebar", size: 18)
                         .foregroundColor(ClaudeColors.textSecondary)
                         .padding(6)
                 }
@@ -84,8 +83,7 @@ struct SidebarDrawerView: View {
                 onClose()
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 15, weight: .semibold))
+                    ClaudeIconView(asset: "anthropicon_add", size: 14)
                     Text("New chat")
                         .font(ClaudeFonts.sans(15, weight: .medium))
                     Spacer()
@@ -101,8 +99,7 @@ struct SidebarDrawerView: View {
 
             // Search box
             HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 13))
+                ClaudeIconView(asset: "anthropicon_search", size: 13)
                     .foregroundColor(ClaudeColors.textSecondary)
                 TextField("Search chats", text: $searchText)
                     .font(ClaudeFonts.sans(14))
@@ -155,8 +152,7 @@ struct SidebarDrawerView: View {
                     onClose()
                 } label: {
                     HStack(spacing: 10) {
-                        Image(systemName: "globe")
-                            .font(.system(size: 15))
+                        ClaudeIconView(asset: "anthropicon_globe", size: 16)
                             .foregroundColor(ClaudeColors.accent)
                         VStack(alignment: .leading, spacing: 1) {
                             Text("Claude.ai Account Mode")
@@ -193,8 +189,7 @@ struct SidebarDrawerView: View {
                             .font(ClaudeFonts.sans(14, weight: .medium))
                             .foregroundColor(ClaudeColors.textPrimary)
                         Spacer()
-                        Image(systemName: "gearshape")
-                            .font(.system(size: 15))
+                        ClaudeIconView(asset: "anthropicon_settings", size: 15)
                             .foregroundColor(ClaudeColors.textSecondary)
                     }
                     .padding(.horizontal, 6)
@@ -238,8 +233,7 @@ struct SidebarDrawerView: View {
         } label: {
             HStack(spacing: 8) {
                 if conv.isPinned {
-                    Image(systemName: "pin.fill")
-                        .font(.system(size: 10))
+                    ClaudeIconView(asset: "anthropicon_pin_fill", size: 11)
                         .foregroundColor(ClaudeColors.accent)
                 }
                 Text(conv.title)
@@ -258,14 +252,14 @@ struct SidebarDrawerView: View {
             Button {
                 store.togglePin(conv.id)
             } label: {
-                Label(conv.isPinned ? "Unpin" : "Pin", systemImage: conv.isPinned ? "pin.slash" : "pin")
+                Label(conv.isPinned ? "Unpin" : "Pin", image: conv.isPinned ? "anthropicon_pin_fill" : "anthropicon_pin")
             }
 
             Button {
                 renameDraft = conv.title
                 renamingConv = conv
             } label: {
-                Label("Rename", systemImage: "pencil")
+                Label("Rename", image: "anthropicon_edit")
             }
 
             Divider()
@@ -273,7 +267,7 @@ struct SidebarDrawerView: View {
             Button(role: .destructive) {
                 store.delete(conv.id)
             } label: {
-                Label("Delete", systemImage: "trash")
+                Label("Delete", image: "anthropicon_trash")
             }
         }
     }

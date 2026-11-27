@@ -5,6 +5,7 @@ import UIKit
 
 struct NativeChatView: View {
     @ObservedObject var store: ConversationStore
+    @ObservedObject private var modelCatalog = ModelCatalogStore.shared
     @AppStorage("selected_model_id") private var selectedModelId = ClaudeModelOption.presets[0].id
     @AppStorage("system_prompt") private var systemPrompt = ""
     @AppStorage("enable_thinking") private var enableThinking = false
@@ -143,6 +144,9 @@ struct NativeChatView: View {
         ) { result in
             handleImportedFiles(result)
         }
+        .task {
+            await modelCatalog.refreshIfNeeded()
+        }
     }
 
     // MARK: - Top Bar
@@ -155,43 +159,47 @@ struct NativeChatView: View {
                     drawerOpen = true
                 }
             } label: {
-                VStack(alignment: .leading, spacing: 4.5) {
-                    Capsule().frame(width: 18, height: 1.8)
-                    Capsule().frame(width: 13, height: 1.8)
-                }
-                .foregroundColor(ClaudeColors.textPrimary)
-                .padding(8)
+                ClaudeIconView(asset: "anthropicon_sidebar", size: 19)
+                    .foregroundColor(ClaudeColors.textPrimary)
+                    .padding(8)
             }
 
             Spacer()
 
             Menu {
-                ForEach(ClaudeModelOption.presets) { option in
+                ForEach(modelCatalog.models) { option in
                     Button {
                         selectedModelId = option.id
                     } label: {
                         HStack {
                             Text(option.displayName)
                             if selectedModelId == option.id {
-                                Image(systemName: "checkmark")
+                                Image("anthropicon_check")
                             }
                         }
+                    }
+                }
+                if !KeychainStore.loadAPIKey().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button {
+                        Task { await modelCatalog.refreshIfNeeded(force: true) }
+                    } label: {
+                        Label("Refresh Live Models", image: "anthropicon_arrowClockwise")
                     }
                 }
                 Divider()
                 Button {
                     onSwitchToWeb()
                 } label: {
-                    Label("Switch to Claude.ai Account", systemImage: "globe")
+                    Label("Switch to Claude.ai Account", image: "anthropicon_globe")
                 }
                 Button {
                     onOpenSettings()
                 } label: {
-                    Label("Settings & API Key", systemImage: "gearshape")
+                    Label("Settings & API Key", image: "anthropicon_settings")
                 }
             } label: {
                 HStack(spacing: 5) {
-                    Text(ClaudeModelOption.displayName(for: selectedModelId))
+                    Text(modelCatalog.displayName(for: selectedModelId))
                         .font(ClaudeFonts.sans(15, weight: .medium))
                         .foregroundColor(ClaudeColors.textPrimary)
                     Image(systemName: "chevron.down")
@@ -210,8 +218,7 @@ struct NativeChatView: View {
                 stopStreamingIfNeeded()
                 store.createNewChat(modelId: selectedModelId)
             } label: {
-                Image(systemName: "square.and.pencil")
-                    .font(.system(size: 17))
+                ClaudeIconView(asset: "anthropicon_chatAdd", size: 19)
                     .foregroundColor(ClaudeColors.textPrimary)
                     .padding(8)
             }
@@ -284,9 +291,9 @@ struct NativeChatView: View {
                 }
 
                 VStack(spacing: 10) {
-                    starterChip("Summarize a complex topic clearly", icon: "text.alignleft")
-                    starterChip("Debug or refactor a Swift snippet", icon: "chevron.left.forwardslash.chevron.right")
-                    starterChip("Draft a thoughtful reply or email", icon: "pencil.line")
+                    starterChip("Summarize a complex topic clearly", icon: "anthropicon_large_projects")
+                    starterChip("Debug or refactor a Swift snippet", icon: "anthropicon_large_code")
+                    starterChip("Draft a thoughtful reply or email", icon: "anthropicon_large_create")
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 8)
@@ -303,8 +310,7 @@ struct NativeChatView: View {
             composerFocused = true
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: icon)
-                    .font(.system(size: 14))
+                ClaudeIconView(asset: icon, size: 17)
                     .foregroundColor(ClaudeColors.accent)
                 Text(prompt)
                     .font(ClaudeFonts.sans(14.5))
@@ -402,9 +408,12 @@ struct NativeChatView: View {
                                 UIPasteboard.general.string = msg.text
                                 triggerHaptic(.light)
                             } label: {
-                                Label("Copy", systemImage: "doc.on.doc")
-                                    .font(ClaudeFonts.sans(12))
-                                    .foregroundColor(ClaudeColors.textSecondary)
+                                HStack(spacing: 4) {
+                                    ClaudeIconView(asset: "anthropicon_copy", size: 12)
+                                    Text("Copy")
+                                }
+                                .font(ClaudeFonts.sans(12))
+                                .foregroundColor(ClaudeColors.textSecondary)
                             }
                             .buttonStyle(.plain)
 
@@ -412,9 +421,12 @@ struct NativeChatView: View {
                                 Button {
                                     regenerateLastAssistant()
                                 } label: {
-                                    Label("Retry", systemImage: "arrow.clockwise")
-                                        .font(ClaudeFonts.sans(12))
-                                        .foregroundColor(ClaudeColors.textSecondary)
+                                    HStack(spacing: 4) {
+                                        ClaudeIconView(asset: "anthropicon_arrowClockwise", size: 12)
+                                        Text("Retry")
+                                    }
+                                    .font(ClaudeFonts.sans(12))
+                                    .foregroundColor(ClaudeColors.textSecondary)
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -439,10 +451,11 @@ struct NativeChatView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 10))
                             .overlay(RoundedRectangle(cornerRadius: 10).stroke(ClaudeColors.border, lineWidth: 1))
                     } else {
-                        HStack(spacing: 5) {
-                            Image(systemName: "doc.text")
-                                .font(.system(size: 13))
-                                .foregroundColor(ClaudeColors.accent)
+                        HStack(spacing: 6) {
+                            Image(FileTypeIconMapper.iconAsset(forFilename: att.filename))
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .frame(width: 15, height: 15)
                             Text(att.filename)
                                 .font(ClaudeFonts.sans(12))
                                 .foregroundColor(ClaudeColors.textPrimary)
@@ -474,14 +487,20 @@ struct NativeChatView: View {
                                         .frame(width: 56, height: 56)
                                         .clipShape(RoundedRectangle(cornerRadius: 10))
                                 } else {
-                                    Text(att.filename)
-                                        .font(ClaudeFonts.sans(12))
-                                        .foregroundColor(ClaudeColors.textPrimary)
-                                        .lineLimit(1)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 8)
-                                        .background(ClaudeColors.surface)
-                                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                                    HStack(spacing: 6) {
+                                        Image(FileTypeIconMapper.iconAsset(forFilename: att.filename))
+                                            .resizable()
+                                            .aspectRatio(contentMode: .fit)
+                                            .frame(width: 15, height: 15)
+                                        Text(att.filename)
+                                            .font(ClaudeFonts.sans(12))
+                                            .foregroundColor(ClaudeColors.textPrimary)
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                    .background(ClaudeColors.surface)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
                                 }
 
                                 Button {
@@ -515,23 +534,22 @@ struct NativeChatView: View {
                         Button {
                             showPhotoPicker = true
                         } label: {
-                            Label("Photo Library", systemImage: "photo.on.rectangle")
+                            Label("Photo Library", image: "anthropicon_images")
                         }
                         if UIImagePickerController.isSourceTypeAvailable(.camera) {
                             Button {
                                 showCameraPicker = true
                             } label: {
-                                Label("Take Photo", systemImage: "camera")
+                                Label("Take Photo", image: "anthropicon_camera")
                             }
                         }
                         Button {
                             showFileImporter = true
                         } label: {
-                            Label("Attach File", systemImage: "doc")
+                            Label("Attach File", image: "anthropicon_attachment")
                         }
                     } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 16, weight: .medium))
+                        ClaudeIconView(asset: "anthropicon_add", size: 15)
                             .foregroundColor(ClaudeColors.textPrimary)
                             .frame(width: 32, height: 32)
                             .background(ClaudeColors.surface)
@@ -561,8 +579,7 @@ struct NativeChatView: View {
                         Button {
                             stopStreamingIfNeeded()
                         } label: {
-                            Image(systemName: "stop.fill")
-                                .font(.system(size: 12, weight: .bold))
+                            ClaudeIconView(asset: "anthropicon_stop_fill", size: 11)
                                 .foregroundColor(.white)
                                 .frame(width: 34, height: 34)
                                 .background(ClaudeColors.textPrimary)
@@ -573,8 +590,7 @@ struct NativeChatView: View {
                         Button {
                             sendMessage()
                         } label: {
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: 15, weight: .bold))
+                            ClaudeIconView(asset: "anthropicon_arrowUp", size: 14)
                                 .foregroundColor(.white)
                                 .frame(width: 34, height: 34)
                                 .background(canSend ? ClaudeColors.accent : ClaudeColors.textSecondary.opacity(0.35))
@@ -630,7 +646,13 @@ struct NativeChatView: View {
     private func startAssistantResponse(for conversationID: UUID) {
         stopStreamingIfNeeded()
         triggerHaptic(.light)
-        SoundPlayer.shared.play("enter")
+        let model = selectedModelId
+        let thinking = enableThinking
+        if thinking && ClaudeModelOption.modelSupportsThinking(model) {
+            SoundPlayer.shared.play("processing")
+        } else {
+            SoundPlayer.shared.play("enter")
+        }
 
         let assistantMsg = ChatMessage(role: .assistant, text: "")
         store.appendMessage(assistantMsg, to: conversationID)
@@ -639,9 +661,7 @@ struct NativeChatView: View {
 
         let history = store.conversations.first(where: { $0.id == conversationID })?.messages.dropLast() ?? []
         let apiKey = KeychainStore.loadAPIKey()
-        let model = selectedModelId
         let sys = systemPrompt
-        let thinking = enableThinking
 
         streamTask = Task {
             var accumText = ""
@@ -686,6 +706,7 @@ struct NativeChatView: View {
                     persist: true
                 )
             } catch {
+                SoundPlayer.shared.play("disconnected")
                 store.updateMessage(
                     id: assistantMsg.id,
                     in: conversationID,

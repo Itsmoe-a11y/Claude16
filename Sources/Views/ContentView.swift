@@ -3,10 +3,11 @@ import SwiftUI
 struct ContentView: View {
     @StateObject private var conversationStore = ConversationStore()
     @StateObject private var webController = ClaudeWebController()
+    @ObservedObject private var modelCatalog = ModelCatalogStore.shared
 
     @AppStorage("app_mode") private var appModeRaw = AppMode.webApp.rawValue
     @AppStorage("appearance_pref") private var appearanceRaw = AppearancePreference.system.rawValue
-    @AppStorage("web_ua_preset") private var uaPresetRaw = WebUserAgentPreset.safari16.rawValue
+    @AppStorage("web_ua_preset_v2") private var uaPresetRaw = WebUserAgentPreset.safari26.rawValue
     @AppStorage("show_web_floating_pill") private var showFloatingPill = true
 
     @State private var showingSettings = false
@@ -21,7 +22,7 @@ struct ContentView: View {
     }
 
     private var uaPreset: WebUserAgentPreset {
-        WebUserAgentPreset(rawValue: uaPresetRaw) ?? .safari16
+        WebUserAgentPreset(rawValue: uaPresetRaw) ?? .safari26
     }
 
     var body: some View {
@@ -34,6 +35,7 @@ struct ContentView: View {
                     ClaudeWebModeView(
                         controller: webController,
                         userAgentPreset: uaPreset,
+                        selectedUAPresetRaw: $uaPresetRaw,
                         showFloatingPill: showFloatingPill,
                         onOpenSettings: { showingSettings = true },
                         onSwitchToNative: { appModeRaw = AppMode.nativeAPI.rawValue }
@@ -54,14 +56,22 @@ struct ContentView: View {
 
             if showSplash {
                 ZStack {
-                    ClaudeColors.background.ignoresSafeArea()
-                    HStack(spacing: 12) {
-                        ClaudeStarburstShape()
-                            .fill(ClaudeColors.accent)
-                            .frame(width: 42, height: 42)
-                        ClaudeWordmarkShape()
-                            .fill(ClaudeColors.textPrimary, style: FillStyle(eoFill: true))
-                            .frame(width: 32 * ClaudeWordmarkShape.aspectRatio, height: 32)
+                    ClaudeColors.launchBackground.ignoresSafeArea()
+                    VStack {
+                        Spacer()
+                        HStack(spacing: 12) {
+                            ClaudeStarburstShape()
+                                .fill(ClaudeColors.accent)
+                                .frame(width: 42, height: 42)
+                            ClaudeWordmarkShape()
+                                .fill(ClaudeColors.textPrimary, style: FillStyle(eoFill: true))
+                                .frame(width: 32 * ClaudeWordmarkShape.aspectRatio, height: 32)
+                        }
+                        Spacer()
+                        AnthropicWordmarkShape()
+                            .fill(ClaudeColors.launchAnthropicTint, style: FillStyle(eoFill: true))
+                            .frame(width: 17 * AnthropicWordmarkShape.aspectRatio, height: 17)
+                            .padding(.bottom, 32)
                     }
                 }
                 .transition(.opacity)
@@ -72,6 +82,9 @@ struct ContentView: View {
         .sheet(isPresented: $showingSettings) {
             SettingsView(webController: webController)
                 .preferredColorScheme(appearancePref.colorScheme)
+        }
+        .task {
+            await modelCatalog.refreshIfNeeded()
         }
         .onAppear {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {

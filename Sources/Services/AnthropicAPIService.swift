@@ -29,6 +29,47 @@ final class AnthropicAPIService {
     static let shared = AnthropicAPIService()
     private init() {}
 
+    func fetchModels(apiKey: String) async throws -> [ClaudeModelOption] {
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { throw AnthropicAPIError.missingAPIKey }
+        guard let url = URL(string: "https://api.anthropic.com/v1/models?limit=100") else {
+            throw AnthropicAPIError.invalidURL
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 20
+        request.setValue(key, forHTTPHeaderField: "x-api-key")
+        request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw AnthropicAPIError.malformedStream("Unexpected response type.")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw AnthropicAPIError.httpError(
+                statusCode: http.statusCode,
+                message: Self.extractAPIErrorMessage(from: data)
+            )
+        }
+
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = root["data"] as? [[String: Any]] else {
+            throw AnthropicAPIError.malformedStream("Unable to parse models list.")
+        }
+
+        return list.compactMap { item in
+            guard let id = item["id"] as? String, !id.isEmpty else { return nil }
+            let displayName = (item["display_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return ClaudeModelOption(
+                id: id,
+                displayName: (displayName?.isEmpty == false ? displayName! : ClaudeModelOption.displayName(for: id)),
+                tagline: "Live from Anthropic API",
+                supportsThinking: ClaudeModelOption.modelSupportsThinking(id)
+            )
+        }
+    }
+
     func streamMessage(
         apiKey: String,
         model: String,
@@ -100,8 +141,7 @@ final class AnthropicAPIService {
             payload["system"] = trimmedSystem
         }
 
-        let supportsThinking = ClaudeModelOption.presets.first(where: { $0.id == model })?.supportsThinking ?? false
-        if enableThinking && supportsThinking {
+        if enableThinking && ClaudeModelOption.modelSupportsThinking(model) {
             let budget = 2048
             payload["max_tokens"] = max(maxTokens, budget + 2048)
             payload["thinking"] = [

@@ -257,9 +257,15 @@ private struct CodeBlockCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text(language.isEmpty ? "code" : language)
-                    .font(ClaudeFonts.sans(12, weight: .medium))
-                    .foregroundColor(Color(hex: 0xB8B4AC))
+                HStack(spacing: 6) {
+                    Image(FileTypeIconMapper.iconAsset(forLanguage: language))
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 15, height: 15)
+                    Text(language.isEmpty ? "code" : language)
+                        .font(ClaudeFonts.sans(12, weight: .medium))
+                        .foregroundColor(Color(hex: 0xB8B4AC))
+                }
 
                 Spacer()
 
@@ -271,8 +277,7 @@ private struct CodeBlockCard: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 11))
+                        ClaudeIconView(asset: copied ? "anthropicon_check" : "anthropicon_copy", size: 12)
                         Text(copied ? "Copied" : "Copy")
                             .font(ClaudeFonts.sans(12, weight: .medium))
                     }

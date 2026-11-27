@@ -2,10 +2,11 @@ import SwiftUI
 
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var modelCatalog = ModelCatalogStore.shared
 
     @AppStorage("app_mode") private var appModeRaw = AppMode.webApp.rawValue
     @AppStorage("appearance_pref") private var appearanceRaw = AppearancePreference.system.rawValue
-    @AppStorage("web_ua_preset") private var uaPresetRaw = WebUserAgentPreset.safari16.rawValue
+    @AppStorage("web_ua_preset_v2") private var uaPresetRaw = WebUserAgentPreset.safari26.rawValue
     @AppStorage("show_web_floating_pill") private var showFloatingPill = true
     @AppStorage("selected_model_id") private var selectedModelId = ClaudeModelOption.presets[0].id
     @AppStorage("system_prompt") private var systemPrompt = ""
@@ -52,7 +53,7 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Picker("User-Agent", selection: $uaPresetRaw) {
+                    Picker("Browser Profile", selection: $uaPresetRaw) {
                         ForEach(WebUserAgentPreset.allCases) { preset in
                             Text(preset.label).tag(preset.rawValue)
                         }
@@ -64,6 +65,13 @@ struct SettingsView: View {
                         dismiss()
                     }
 
+                    Button("Flush Script Cache (Keep Login)") {
+                        Task {
+                            await webController.clearCacheAndReload()
+                            dismiss()
+                        }
+                    }
+
                     Button("Clear Cookies & Web Cache", role: .destructive) {
                         Task {
                             await webController.clearWebsiteData()
@@ -73,7 +81,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Claude.ai Account Mode")
                 } footer: {
-                    Text("Use Claude.ai mode for Free, Pro, and Max subscriptions. If you hide the floating button, shake your phone to open Settings.")
+                    Text("Uses modern Safari 26 compatibility profile with iOS 16 WebKit polyfills. If a sign-in flow prefers desktop mode, switch Browser Profile above. Shake your phone anytime to open Settings if the floating button is hidden.")
                 }
 
                 Section {
@@ -92,24 +100,57 @@ struct SettingsView: View {
                         Button {
                             revealKey.toggle()
                         } label: {
-                            Image(systemName: revealKey ? "eye.slash" : "eye")
-                                .foregroundColor(ClaudeColors.textSecondary)
+                            ClaudeIconView(
+                                asset: revealKey ? "anthropicon_eye_slash" : "anthropicon_eye",
+                                size: 16
+                            )
+                            .foregroundColor(ClaudeColors.textSecondary)
                         }
                         .buttonStyle(.plain)
                     }
 
-                    Button("Save API Key") {
+                    Button("Save API Key & Sync Models") {
                         KeychainStore.saveAPIKey(apiKeyInput)
+                        Task {
+                            await modelCatalog.refreshIfNeeded(force: true)
+                        }
                     }
                     .foregroundColor(ClaudeColors.accent)
 
                     Picker("Model", selection: $selectedModelId) {
-                        ForEach(ClaudeModelOption.presets) { model in
+                        ForEach(modelCatalog.models) { model in
                             Text(model.displayName).tag(model.id)
                         }
-                        if !ClaudeModelOption.presets.contains(where: { $0.id == selectedModelId }) {
+                        if !modelCatalog.models.contains(where: { $0.id == selectedModelId }) {
                             Text(selectedModelId).tag(selectedModelId)
                         }
+                    }
+
+                    Button {
+                        KeychainStore.saveAPIKey(apiKeyInput)
+                        Task {
+                            await modelCatalog.refreshIfNeeded(force: true)
+                        }
+                    } label: {
+                        HStack {
+                            Text("Refresh Live Models from API")
+                                .foregroundColor(ClaudeColors.accent)
+                            Spacer()
+                            if modelCatalog.isRefreshing {
+                                ProgressView()
+                                    .scaleEffect(0.8)
+                            } else {
+                                ClaudeIconView(asset: "anthropicon_arrowClockwise", size: 13)
+                                    .foregroundColor(ClaudeColors.accent)
+                            }
+                        }
+                    }
+                    .disabled(apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || modelCatalog.isRefreshing)
+
+                    if let status = modelCatalog.syncStatusMessage {
+                        Text(status)
+                            .font(ClaudeFonts.sans(12))
+                            .foregroundColor(ClaudeColors.textSecondary)
                     }
 
                     HStack {
@@ -153,6 +194,9 @@ struct SettingsView: View {
                     .font(ClaudeFonts.sans(15, weight: .semibold))
                     .foregroundColor(ClaudeColors.accent)
                 }
+            }
+            .task {
+                await modelCatalog.refreshIfNeeded()
             }
             .alert("Web Data Cleared", isPresented: $clearedWebNotice) {
                 Button("OK", role: .cancel) {}
