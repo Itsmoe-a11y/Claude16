@@ -1,0 +1,81 @@
+import SwiftUI
+
+struct ContentView: View {
+    @StateObject private var conversationStore = ConversationStore()
+    @StateObject private var webController = ClaudeWebController()
+
+    @AppStorage("app_mode") private var appModeRaw = AppMode.webApp.rawValue
+    @AppStorage("appearance_pref") private var appearanceRaw = AppearancePreference.system.rawValue
+    @AppStorage("web_ua_preset") private var uaPresetRaw = WebUserAgentPreset.safari16.rawValue
+    @AppStorage("show_web_floating_pill") private var showFloatingPill = true
+
+    @State private var showingSettings = false
+    @State private var showSplash = true
+
+    private var activeMode: AppMode {
+        AppMode(rawValue: appModeRaw) ?? .webApp
+    }
+
+    private var appearancePref: AppearancePreference {
+        AppearancePreference(rawValue: appearanceRaw) ?? .system
+    }
+
+    private var uaPreset: WebUserAgentPreset {
+        WebUserAgentPreset(rawValue: uaPresetRaw) ?? .safari16
+    }
+
+    var body: some View {
+        ZStack {
+            ClaudeColors.background.ignoresSafeArea()
+
+            Group {
+                switch activeMode {
+                case .webApp:
+                    ClaudeWebModeView(
+                        controller: webController,
+                        userAgentPreset: uaPreset,
+                        showFloatingPill: showFloatingPill,
+                        onOpenSettings: { showingSettings = true },
+                        onSwitchToNative: { appModeRaw = AppMode.nativeAPI.rawValue }
+                    )
+                case .nativeAPI:
+                    NativeChatView(
+                        store: conversationStore,
+                        onSwitchToWeb: { appModeRaw = AppMode.webApp.rawValue },
+                        onOpenSettings: { showingSettings = true }
+                    )
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .claudeDeviceDidShake)) { _ in
+                if !showFloatingPill && activeMode == .webApp {
+                    showingSettings = true
+                }
+            }
+
+            if showSplash {
+                ZStack {
+                    ClaudeColors.background.ignoresSafeArea()
+                    VStack(spacing: 14) {
+                        ClaudeStarburstShape()
+                            .fill(ClaudeColors.accent)
+                            .frame(width: 60, height: 60)
+                    }
+                }
+                .transition(.opacity)
+                .zIndex(100)
+            }
+        }
+        .preferredColorScheme(appearancePref.colorScheme)
+        .sheet(isPresented: $showingSettings) {
+            SettingsView(webController: webController)
+                .preferredColorScheme(appearancePref.colorScheme)
+        }
+        .onAppear {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                withAnimation(.easeOut(duration: 0.25)) {
+                    showSplash = false
+                }
+            }
+        }
+    }
+}

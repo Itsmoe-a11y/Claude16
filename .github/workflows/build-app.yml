@@ -1,0 +1,102 @@
+name: Build Claude16 (.ipa & .tipa)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      upload_release:
+        description: 'Upload package to GitHub Release'
+        required: false
+        type: boolean
+        default: true
+      release_tag:
+        description: 'Release Tag (defaults to v1.0.0)'
+        required: false
+        type: string
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build_app:
+    name: Build Claude iOS 16 App
+    runs-on: macos-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Cache Homebrew
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/Homebrew
+            /usr/local/Homebrew
+          key: brew-tools-${{ runner.os }}-xcodegen-ldid-v1
+          restore-keys: |
+            brew-tools-${{ runner.os }}-
+
+      - name: Install Build Toolchain
+        run: |
+          brew install xcodegen ldid
+
+      - name: Show Xcode & SDK Info
+        run: |
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Make Scripts Executable
+        run: |
+          chmod +x tools/*.sh
+
+      - name: Compile and Package Claude16
+        run: |
+          ./tools/build-app.sh "$GITHUB_WORKSPACE"
+
+      - name: Verify IPA Structure & Entitlements
+        run: |
+          ls -lh "$GITHUB_WORKSPACE/Claude16.ipa" "$GITHUB_WORKSPACE/Claude16.tipa"
+          mkdir -p /tmp/verify
+          unzip -q "$GITHUB_WORKSPACE/Claude16.ipa" -d /tmp/verify
+          ldid -e /tmp/verify/Payload/Claude.app/Claude
+          if ! ldid -e /tmp/verify/Payload/Claude.app/Claude | grep -q "application-identifier"; then
+            echo "FATAL: Entitlements missing from final binary!" >&2
+            exit 1
+          fi
+          echo "SUCCESS: Claude16 binary verified for iOS 16.0."
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Claude16-Packages
+          path: |
+            Claude16.ipa
+            Claude16.tipa
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.upload_release == 'true') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.0.0' }}
+          name: "Claude16 ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.0.0' }}"
+          body: |
+            ## Claude for iOS 16.0+
+
+            Native iOS 16.0+ Claude client matching the official Claude design, built for **TrollStore**.
+
+            ### Features:
+            - **Claude.ai App Mode** (Default): Seamless, zero-chrome experience for your Claude Free/Pro/Max account with OAuth popup support, persistent login, and photo/file uploads.
+            - **Native API Mode**: Full native SwiftUI interface (`AnthropicSans`, `AnthropicSerif`, `JetBrainsMono`) with streaming responses, Extended Thinking support, Markdown & code blocks, attachments, and local conversation drawer using your Anthropic API key.
+            - Official warm parchment & dark charcoal palette with Claude starburst icon and splash screen.
+          files: |
+            Claude16.ipa
+            Claude16.tipa
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
