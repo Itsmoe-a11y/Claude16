@@ -11,6 +11,7 @@ struct SettingsView: View {
     @AppStorage("system_prompt") private var systemPrompt = ""
     @AppStorage("enable_thinking") private var enableThinking = false
     @AppStorage("enable_haptics") private var enableHaptics = true
+    @AppStorage("enable_sounds") private var enableSounds = true
 
     @ObservedObject var webController: ClaudeWebController
     @State private var apiKeyInput: String = KeychainStore.loadAPIKey()
@@ -45,6 +46,7 @@ struct SettingsView: View {
                         }
                     }
                     Toggle("Haptic Feedback", isOn: $enableHaptics)
+                    Toggle("Claude UI Sounds", isOn: $enableSounds)
                 } header: {
                     Text("Appearance")
                 }

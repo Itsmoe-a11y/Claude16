@@ -16,6 +16,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
     @Published var currentURL: URL?
     @Published var popupSession: WebPopupSession?
     @Published var loadError: String?
+    @Published var downloadedFileURL: URL?
 
     weak var mainWebView: WKWebView?
     private var progressObs: NSKeyValueObservation?
@@ -132,8 +133,9 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         let controller: ClaudeWebController
+        private var pendingDownloadURL: URL?
 
         private let inAppHostSuffixes = [
             "claude.ai",
@@ -222,7 +224,59 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
                 return
             }
 
+            if navigationAction.shouldPerformDownload {
+                decisionHandler(.download)
+                return
+            }
+
             decisionHandler(.allow)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationResponse: WKNavigationResponse,
+            decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+        ) {
+            if !navigationResponse.canShowMIMEType {
+                decisionHandler(.download)
+            } else {
+                decisionHandler(.allow)
+            }
+        }
+
+        func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+            download.delegate = self
+        }
+
+        func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+            download.delegate = self
+        }
+
+        // MARK: - WKDownloadDelegate
+
+        func download(
+            _ download: WKDownload,
+            decideDestinationUsing response: URLResponse,
+            suggestedFilename: String,
+            completionHandler: @escaping (URL?) -> Void
+        ) {
+            let safeName = suggestedFilename.isEmpty ? "claude-export" : suggestedFilename
+            let dest = FileManager.default.temporaryDirectory
+                .appendingPathComponent("\(UUID().uuidString)-\(safeName)")
+            pendingDownloadURL = dest
+            completionHandler(dest)
+        }
+
+        func downloadDidFinish(_ download: WKDownload) {
+            guard let url = pendingDownloadURL else { return }
+            pendingDownloadURL = nil
+            Task { @MainActor in
+                controller.downloadedFileURL = url
+            }
+        }
+
+        func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+            pendingDownloadURL = nil
         }
 
         // MARK: - WKUIDelegate (OAuth Popups + JS Dialogs)
@@ -472,6 +526,14 @@ struct ClaudeWebModeView: View {
                 controller.popupSession = nil
             }
         }
+        .sheet(isPresented: Binding(
+            get: { controller.downloadedFileURL != nil },
+            set: { if !$0 { controller.downloadedFileURL = nil } }
+        )) {
+            if let fileURL = controller.downloadedFileURL {
+                ShareSheetView(activityItems: [fileURL])
+            }
+        }
     }
 
     private var floatingControlMenu: some View {
@@ -520,4 +582,14 @@ struct ClaudeWebModeView: View {
                 .shadow(color: Color.black.opacity(0.14), radius: 8, x: 0, y: 3)
         }
     }
+}
+
+struct ShareSheetView: UIViewControllerRepresentable {
+    let activityItems: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

@@ -57,13 +57,13 @@ struct SidebarDrawerView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Header
-            HStack(spacing: 10) {
+            HStack(spacing: 9) {
                 ClaudeStarburstShape()
                     .fill(ClaudeColors.accent)
                     .frame(width: 24, height: 24)
-                Text("Claude")
-                    .font(ClaudeFonts.serif(22, weight: .medium))
-                    .foregroundColor(ClaudeColors.textPrimary)
+                ClaudeWordmarkShape()
+                    .fill(ClaudeColors.textPrimary, style: FillStyle(eoFill: true))
+                    .frame(width: 21 * ClaudeWordmarkShape.aspectRatio, height: 21)
                 Spacer()
                 Button {
                     onClose()

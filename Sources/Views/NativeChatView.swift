@@ -630,6 +630,7 @@ struct NativeChatView: View {
     private func startAssistantResponse(for conversationID: UUID) {
         stopStreamingIfNeeded()
         triggerHaptic(.light)
+        SoundPlayer.shared.play("enter")
 
         let assistantMsg = ChatMessage(role: .assistant, text: "")
         store.appendMessage(assistantMsg, to: conversationID)
@@ -675,6 +676,7 @@ struct NativeChatView: View {
                     persist: true
                 )
                 triggerHaptic(.soft)
+                SoundPlayer.shared.play("exit")
             } catch is CancellationError {
                 store.updateMessage(
                     id: assistantMsg.id,

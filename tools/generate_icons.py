@@ -172,14 +172,14 @@ def write_png(w, h, rgba_bytes, out_path):
         f.write(png)
 
 def render_app_icon(w, h, poly, out_path):
-    cov = rasterize_alpha(w, h, poly, pad_frac=0.17, ss=4 if w <= 256 else 2)
+    cov = rasterize_alpha(w, h, poly, pad_frac=0.145, ss=4 if w <= 256 else 2)
     px = bytearray(w * h * 4)
     for y in range(h):
         ny = y / max(1, h - 1)
-        # Warm official Claude terracotta backdrop (#DB6B47 -> #D97757 subtle vertical sheen)
-        br = int(219 * (1 - ny) + 217 * ny)
-        bg = int(107 * (1 - ny) + 119 * ny)
-        bb = int(71  * (1 - ny) + 87  * ny)
+        # Exact vertical gradient sampled from official Claude AppIcon76x76@2x~ipad.png (#D97757 -> #DB6843)
+        br = int(217 * (1 - ny) + 219 * ny)
+        bg = int(119 * (1 - ny) + 104 * ny)
+        bb = int(87  * (1 - ny) + 67  * ny)
         for x in range(w):
             idx = y * w + x
             a = cov[idx]

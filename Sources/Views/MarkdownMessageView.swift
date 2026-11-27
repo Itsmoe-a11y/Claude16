@@ -27,6 +27,13 @@ struct MarkdownMessageView: View {
     let isStreaming: Bool
 
     @State private var showThinking = false
+    @State private var thinkingPhraseIndex = 0
+
+    private static let thinkingPhrases = [
+        "thinking…",
+        "thinking some more…",
+        "almost done thinking…"
+    ]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -40,15 +47,27 @@ struct MarkdownMessageView: View {
             }
 
             if isStreaming && text.isEmpty {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     ProgressView()
                         .scaleEffect(0.78)
                         .tint(ClaudeColors.accent)
-                    Text("Thinking...")
+                    Text(Self.thinkingPhrases[thinkingPhraseIndex])
                         .font(ClaudeFonts.sans(14))
                         .foregroundColor(ClaudeColors.textSecondary)
                 }
                 .padding(.vertical, 4)
+                .onAppear {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                        if isStreaming && thinkingPhraseIndex == 0 {
+                            thinkingPhraseIndex = 1
+                        }
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) {
+                        if isStreaming && thinkingPhraseIndex <= 1 {
+                            thinkingPhraseIndex = 2
+                        }
+                    }
+                }
             }
         }
     }

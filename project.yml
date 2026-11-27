@@ -24,6 +24,7 @@ targets:
       - path: Sources
       - path: Resources/Assets.xcassets
       - path: Resources/Fonts
+      - path: Resources/Sounds
     settings:
       base:
         INFOPLIST_FILE: Resources/Info.plist

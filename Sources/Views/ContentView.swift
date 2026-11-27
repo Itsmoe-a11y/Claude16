@@ -55,10 +55,13 @@ struct ContentView: View {
             if showSplash {
                 ZStack {
                     ClaudeColors.background.ignoresSafeArea()
-                    VStack(spacing: 14) {
+                    HStack(spacing: 12) {
                         ClaudeStarburstShape()
                             .fill(ClaudeColors.accent)
-                            .frame(width: 60, height: 60)
+                            .frame(width: 42, height: 42)
+                        ClaudeWordmarkShape()
+                            .fill(ClaudeColors.textPrimary, style: FillStyle(eoFill: true))
+                            .frame(width: 32 * ClaudeWordmarkShape.aspectRatio, height: 32)
                     }
                 }
                 .transition(.opacity)
