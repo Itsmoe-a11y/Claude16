@@ -131,11 +131,12 @@ jobs:
 
           # 2. Compile real Swift ClaudeJSTranspiler.swift & test edge cases + LIVE 59 claude.ai boot modules!
           tmpdir = tempfile.mkdtemp(prefix='cl16_ci_')
-          driver = os.path.join(tmpdir, 'driver.swift')
+          driver = os.path.join(tmpdir, 'main.swift')
           bin_path = os.path.join(tmpdir, 'transpiler_cli')
           with open(driver, 'w') as f:
               f.write(r'''
           import Foundation
+          func runMain() throws {
           let args = CommandLine.arguments
           if args.count >= 2 && args[1] == "--selftest" {
               let cases: [(String, String)] = [
@@ -160,7 +161,7 @@ jobs:
               let k = ClaudeJSTranspiler.canonicalKey("https://assets-proxy.anthropic.com/x.js?v=2&again=1")
               if k != "https://assets-proxy.anthropic.com/x.js?v=2" { fatalError("canonicalKey failed: \(k)") }
               print("SWIFT_TRANSPILER_SELFTEST_OK")
-          } else if args.count >= 4 && args[1] == "--transpile" {
+          } else if args.count >= 5 && args[1] == "--transpile" {
               let inPath = args[2]
               let urlStr = args[3]
               let outPath = args[4]
@@ -170,6 +171,8 @@ jobs:
               let data = try JSONSerialization.data(withJSONObject: obj)
               try data.write(to: URL(fileURLWithPath: outPath))
           }
+          }
+          try runMain()
           ''')
           subprocess.run(['swiftc', '-O', 'Sources/Web/ClaudeJSTranspiler.swift', driver, '-o', bin_path], check=True)
           subprocess.run([bin_path, '--selftest'], check=True)
@@ -235,7 +238,10 @@ jobs:
               f.write(dom_shim + '\n' + lb_js + '\n' + pf_js + '\n' + mh_js + '\n')
               for u in order:
                   tr = fetched[u]
-                  f.write(f'try {{ new Function("__exp", {json.dumps(tr["code"])}); }} catch(e) {{ print("PARSE_ERR " + {json.dumps(u)} + ": " + e); throw e; }}\n')
+                  if tr.get('tla'):
+                      f.write(f'try {{ eval("(async function(__exp){{" + {json.dumps(tr["code"])} + "\\n}})"); }} catch(e) {{ print("PARSE_ERR " + {json.dumps(u)} + ": " + e); throw e; }}\n')
+                  else:
+                      f.write(f'try {{ new Function("__exp", {json.dumps(tr["code"])}); }} catch(e) {{ print("PARSE_ERR " + {json.dumps(u)} + ": " + e); throw e; }}\n')
               f.write('print("ALL_59_LIVE_MODULES_PARSED_OK");\n')
           subprocess.run([jsc, parse_check_path], check=True)
           PYEOF
