@@ -6,17 +6,24 @@ import CryptoKit
 /// inside WKWebView's `.page` content world (completely bypassing CSP and iOS 16.0 syntax gaps).
 @MainActor
 final class ClaudeModuleLoader {
-    struct CachedModule: Codable {
+    struct CachedModule: Codable, Sendable {
         let code: String
         let staticDeps: [String]
+        let hasTopLevelAwait: Bool
+    }
+
+    private final class WebViewState {
+        var navEpoch: Int = 0
+        var evaluatedCanons: Set<String> = []
+        var activeCanons: Set<String> = []
+        var importMap: [String: String] = [:]
+        var serialBootTask: Task<Void, Never>?
     }
 
     private let session: URLSession
     private let cacheDir: URL
     private var memoryCache: [String: CachedModule] = [:]
-    private var evaluatedInCurrentNav: Set<String> = []
-    private var currentNavEpoch: Int = 0
-    private var activeImports: Set<String> = []
+    private var statesByWebView: [ObjectIdentifier: WebViewState] = [:]
 
     init() {
         let cfg = URLSessionConfiguration.default
@@ -27,17 +34,46 @@ final class ClaudeModuleLoader {
 
         let baseCache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        self.cacheDir = baseCache.appendingPathComponent("ClaudeModulesV1", isDirectory: true)
+        self.cacheDir = baseCache.appendingPathComponent("ClaudeModulesV2", isDirectory: true)
         try? FileManager.default.createDirectory(at: self.cacheDir, withIntermediateDirectories: true)
     }
 
-    func resetForNewNavigation() {
-        currentNavEpoch += 1
-        evaluatedInCurrentNav.removeAll()
-        activeImports.removeAll()
+    private func state(for webView: WKWebView) -> WebViewState {
+        let id = ObjectIdentifier(webView)
+        if let existing = statesByWebView[id] {
+            return existing
+        }
+        let s = WebViewState()
+        statesByWebView[id] = s
+        return s
     }
 
-    var navigationEpoch: Int { currentNavEpoch }
+    func navigationEpoch(for webView: WKWebView) -> Int {
+        state(for: webView).navEpoch
+    }
+
+    func resetForNewNavigation(webView: WKWebView) {
+        let st = state(for: webView)
+        st.navEpoch += 1
+        st.evaluatedCanons.removeAll()
+        st.activeCanons.removeAll()
+        st.importMap.removeAll()
+        st.serialBootTask?.cancel()
+        st.serialBootTask = nil
+    }
+
+    func clearCache() {
+        memoryCache.removeAll()
+        try? FileManager.default.removeItem(at: cacheDir)
+        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+    }
+
+    func updateImportMap(_ importMap: [String: String], for webView: WKWebView) {
+        let st = state(for: webView)
+        for (k, v) in importMap {
+            st.importMap[k] = v
+        }
+    }
 
     func handleBootEntry(
         entryURL: String,
@@ -47,36 +83,127 @@ final class ClaudeModuleLoader {
         controller: ClaudeWebController,
         epoch: Int
     ) {
-        let canon = ClaudeJSTranspiler.canonicalKey(entryURL)
-        guard epoch == currentNavEpoch else { return }
-        guard !evaluatedInCurrentNav.contains(canon), !activeImports.contains(canon) else { return }
-        activeImports.insert(canon)
+        let st = state(for: webView)
+        guard epoch == st.navEpoch else { return }
+        for (k, v) in importMap { st.importMap[k] = v }
 
-        Task { @MainActor in
+        let effectiveEntry = ClaudeJSTranspiler.resolveModuleURL(entryURL, baseURL: entryURL, importMap: st.importMap)
+        let canon = ClaudeJSTranspiler.canonicalKey(effectiveEntry)
+        guard !st.evaluatedCanons.contains(canon), !st.activeCanons.contains(canon) else { return }
+        st.activeCanons.insert(canon)
+
+        let prevTask = st.serialBootTask
+        st.serialBootTask = Task { @MainActor [weak self, weak webView, weak controller] in
+            if let prevTask { _ = await prevTask.result }
+            guard let self, let webView, let controller else { return }
+            let curSt = self.state(for: webView)
+            guard epoch == curSt.navEpoch else {
+                curSt.activeCanons.remove(canon)
+                return
+            }
             do {
-                let ordered = try await resolveClosure(
-                    rootURL: entryURL,
-                    importMap: importMap,
+                let ordered = try await self.resolveClosure(
+                    rootURL: effectiveEntry,
+                    importMap: curSt.importMap,
+                    evaluatedSet: curSt.evaluatedCanons,
                     userAgent: userAgent
                 )
-                guard epoch == self.currentNavEpoch else { return }
-                let loadedCount = try await evaluateModules(
+                guard epoch == curSt.navEpoch else { return }
+                let loadedCount = try await self.evaluateModules(
                     ordered,
-                    canonicalAliasMap: [canon: entryURL],
                     in: webView,
+                    controller: controller,
+                    state: curSt,
                     epoch: epoch
                 )
-                controller.transpiledModulesCount += loadedCount
-                controller.captureDOMSnapshot()
+                if webView === controller.mainWebView {
+                    controller.transpiledModulesCount += loadedCount
+                    controller.captureDOMSnapshot()
+                }
             } catch {
-                if epoch == self.currentNavEpoch {
-                    let msg = "ModuleLoader(\(entryURL)): \(error.localizedDescription)"
+                if epoch == curSt.navEpoch {
+                    let msg = "ModuleLoader(\(URL(string: effectiveEntry)?.lastPathComponent ?? effectiveEntry)): \(error.localizedDescription)"
                     if !controller.capturedJSErrors.contains(msg) {
                         controller.capturedJSErrors.append(msg)
                     }
+                    controller.captureDOMSnapshot()
                 }
             }
-            self.activeImports.remove(canon)
+            curSt.activeCanons.remove(canon)
+        }
+    }
+
+    func handleInlineModule(
+        code: String,
+        baseURL: String,
+        inlineId: String,
+        importMap: [String: String],
+        userAgent: String,
+        webView: WKWebView,
+        controller: ClaudeWebController,
+        epoch: Int
+    ) {
+        let st = state(for: webView)
+        guard epoch == st.navEpoch else { return }
+        for (k, v) in importMap { st.importMap[k] = v }
+
+        let pseudoURL = "\(baseURL)#__inline_\(inlineId)"
+        let canon = ClaudeJSTranspiler.canonicalKey(pseudoURL)
+        guard !st.evaluatedCanons.contains(canon), !st.activeCanons.contains(canon) else { return }
+        st.activeCanons.insert(canon)
+
+        let capturedMap = st.importMap
+        let prevTask = st.serialBootTask
+        st.serialBootTask = Task { @MainActor [weak self, weak webView, weak controller] in
+            if let prevTask { _ = await prevTask.result }
+            guard let self, let webView, let controller else { return }
+            let curSt = self.state(for: webView)
+            guard epoch == curSt.navEpoch else {
+                curSt.activeCanons.remove(canon)
+                return
+            }
+            do {
+                let transpiled = await Self.transpileOffMain(source: code, moduleURL: baseURL, importMap: capturedMap)
+                var depOrdered: [(url: String, module: CachedModule)] = []
+                for dep in transpiled.staticDeps {
+                    let dc = ClaudeJSTranspiler.canonicalKey(dep)
+                    if curSt.evaluatedCanons.contains(dc) { continue }
+                    let sub = try await self.resolveClosure(
+                        rootURL: dep,
+                        importMap: curSt.importMap,
+                        evaluatedSet: curSt.evaluatedCanons,
+                        userAgent: userAgent
+                    )
+                    depOrdered.append(contentsOf: sub)
+                }
+                let inlineMod = CachedModule(
+                    code: transpiled.code,
+                    staticDeps: transpiled.staticDeps,
+                    hasTopLevelAwait: transpiled.hasTopLevelAwait
+                )
+                depOrdered.append((url: pseudoURL, module: inlineMod))
+                guard epoch == curSt.navEpoch else { return }
+                let loadedCount = try await self.evaluateModules(
+                    depOrdered,
+                    in: webView,
+                    controller: controller,
+                    state: curSt,
+                    epoch: epoch
+                )
+                if webView === controller.mainWebView {
+                    controller.transpiledModulesCount += loadedCount
+                    controller.captureDOMSnapshot()
+                }
+            } catch {
+                if epoch == curSt.navEpoch {
+                    let msg = "InlineModule(\(inlineId)): \(error.localizedDescription)"
+                    if !controller.capturedJSErrors.contains(msg) {
+                        controller.capturedJSErrors.append(msg)
+                    }
+                    controller.captureDOMSnapshot()
+                }
+            }
+            curSt.activeCanons.remove(canon)
         }
     }
 
@@ -89,38 +216,52 @@ final class ClaudeModuleLoader {
         controller: ClaudeWebController,
         epoch: Int
     ) {
-        Task { @MainActor in
-            let resolvedURL = ClaudeJSTranspiler.resolveModuleURL(targetURL, baseURL: targetURL, importMap: importMap)
+        let st = state(for: webView)
+        for (k, v) in importMap { st.importMap[k] = v }
+
+        Task { @MainActor [weak self, weak webView, weak controller] in
+            guard let self, let webView, let controller else { return }
+            let curSt = self.state(for: webView)
+            let resolvedURL = ClaudeJSTranspiler.resolveModuleURL(targetURL, baseURL: targetURL, importMap: curSt.importMap)
             do {
-                let ordered = try await resolveClosure(
+                let ordered = try await self.resolveClosure(
                     rootURL: resolvedURL,
-                    importMap: importMap,
+                    importMap: curSt.importMap,
+                    evaluatedSet: curSt.evaluatedCanons,
                     userAgent: userAgent
                 )
-                guard epoch == self.currentNavEpoch else { return }
-                let loadedCount = try await evaluateModules(
+                guard epoch == curSt.navEpoch else { return }
+                let loadedCount = try await self.evaluateModules(
                     ordered,
-                    canonicalAliasMap: [ClaudeJSTranspiler.canonicalKey(resolvedURL): resolvedURL],
                     in: webView,
+                    controller: controller,
+                    state: curSt,
                     epoch: epoch
                 )
-                controller.transpiledModulesCount += loadedCount
+                if webView === controller.mainWebView {
+                    controller.transpiledModulesCount += loadedCount
+                }
                 let esc = Self.jsEscape(resolvedURL)
-                _ = try? await evalPageJS("window.__clResolveDyn(\(callId),\"\(esc)\");", in: webView)
+                _ = try await self.evalPageJS("window.__clResolveDyn(\(callId),\"\(esc)\");", in: webView)
             } catch {
-                if epoch == self.currentNavEpoch {
+                if epoch == curSt.navEpoch {
+                    let msg = "DynImport(\(URL(string: resolvedURL)?.lastPathComponent ?? resolvedURL)): \(error.localizedDescription)"
+                    if !controller.capturedJSErrors.contains(msg) {
+                        controller.capturedJSErrors.append(msg)
+                    }
                     let errEsc = Self.jsEscape(error.localizedDescription)
-                    _ = try? await evalPageJS("window.__clRejectDyn(\(callId),\"\(errEsc)\");", in: webView)
+                    _ = try? await self.evalPageJS("window.__clRejectDyn(\(callId),\"\(errEsc)\");", in: webView)
                 }
             }
         }
     }
 
-    // MARK: - Dependency Closure + Parallel Fetch
+    // MARK: - Dependency Closure + Parallel Off-Main Fetch & Transpilation
 
     private func resolveClosure(
         rootURL: String,
         importMap: [String: String],
+        evaluatedSet: Set<String>,
         userAgent: String
     ) async throws -> [(url: String, module: CachedModule)] {
         var fetched: [String: (url: String, module: CachedModule)] = [:]
@@ -129,9 +270,10 @@ final class ClaudeModuleLoader {
         while !frontier.isEmpty {
             var batchMap: [String: String] = [:]
             for u in frontier {
-                let c = ClaudeJSTranspiler.canonicalKey(u)
-                if fetched[c] == nil && !evaluatedInCurrentNav.contains(c) && batchMap[c] == nil {
-                    batchMap[c] = u
+                let resolved = ClaudeJSTranspiler.resolveModuleURL(u, baseURL: u, importMap: importMap)
+                let c = ClaudeJSTranspiler.canonicalKey(resolved)
+                if fetched[c] == nil && !evaluatedSet.contains(c) && batchMap[c] == nil {
+                    batchMap[c] = resolved
                 }
             }
             frontier.removeAll()
@@ -140,19 +282,39 @@ final class ClaudeModuleLoader {
             let pairs = Array(batchMap.values)
             var nextURLs: [String] = []
 
-            // Fetch up to 12 in parallel per wave
             for start in stride(from: 0, to: pairs.count, by: 12) {
                 let slice = Array(pairs[start..<min(start + 12, pairs.count)])
-                let waveResults = try await withThrowingTaskGroup(of: (String, CachedModule).self) { group in
-                    for urlStr in slice {
+                var cachedHits: [(String, CachedModule)] = []
+                var fetchQueue: [(urlStr: String, canon: String, diskFile: URL)] = []
+
+                for urlStr in slice {
+                    let canon = ClaudeJSTranspiler.canonicalKey(urlStr)
+                    if let cached = memoryCache[canon] {
+                        cachedHits.append((urlStr, cached))
+                    } else {
+                        let diskFile = cacheDir.appendingPathComponent(Self.sha256Hex(canon) + ".json")
+                        fetchQueue.append((urlStr, canon, diskFile))
+                    }
+                }
+
+                let sessionRef = self.session
+                let waveResults = try await withThrowingTaskGroup(of: (String, String, CachedModule).self) { group in
+                    for item in fetchQueue {
                         group.addTask {
-                            let mod = try await self.loadTranspiledModule(urlStr: urlStr, importMap: importMap, userAgent: userAgent)
-                            return (urlStr, mod)
+                            let mod = try await Self.fetchOrLoadDiskModule(
+                                urlStr: item.urlStr,
+                                diskFile: item.diskFile,
+                                importMap: importMap,
+                                userAgent: userAgent,
+                                session: sessionRef
+                            )
+                            return (item.urlStr, item.canon, mod)
                         }
                     }
-                    var out: [(String, CachedModule)] = []
-                    for try await item in group {
-                        out.append(item)
+                    var out: [(String, CachedModule)] = cachedHits
+                    for try await (urlStr, canon, mod) in group {
+                        self.memoryCache[canon] = mod
+                        out.append((urlStr, mod))
                     }
                     return out
                 }
@@ -162,7 +324,7 @@ final class ClaudeModuleLoader {
                     fetched[c] = (urlStr, mod)
                     for dep in mod.staticDeps {
                         let dc = ClaudeJSTranspiler.canonicalKey(dep)
-                        if fetched[dc] == nil && !evaluatedInCurrentNav.contains(dc) {
+                        if fetched[dc] == nil && !evaluatedSet.contains(dc) {
                             nextURLs.append(dep)
                         }
                     }
@@ -196,20 +358,25 @@ final class ClaudeModuleLoader {
         return ordered
     }
 
-    private func loadTranspiledModule(
-        urlStr: String,
-        importMap: [String: String],
-        userAgent: String
-    ) async throws -> CachedModule {
-        let canon = ClaudeJSTranspiler.canonicalKey(urlStr)
-        if let cached = memoryCache[canon] {
-            return cached
-        }
+    private nonisolated static func transpileOffMain(
+        source: String,
+        moduleURL: String,
+        importMap: [String: String]
+    ) async -> ClaudeJSTranspiler.TranspileResult {
+        await Task.detached(priority: .userInitiated) {
+            ClaudeJSTranspiler.transpileModule(source: source, moduleURL: moduleURL, importMap: importMap)
+        }.value
+    }
 
-        let diskFile = cacheDir.appendingPathComponent(Self.sha256Hex(canon) + ".json")
+    private nonisolated static func fetchOrLoadDiskModule(
+        urlStr: String,
+        diskFile: URL,
+        importMap: [String: String],
+        userAgent: String,
+        session: URLSession
+    ) async throws -> CachedModule {
         if let data = try? Data(contentsOf: diskFile),
            let decoded = try? JSONDecoder().decode(CachedModule.self, from: data) {
-            memoryCache[canon] = decoded
             return decoded
         }
 
@@ -222,73 +389,134 @@ final class ClaudeModuleLoader {
         req.setValue("https://claude.ai", forHTTPHeaderField: "Origin")
 
         let (data, response) = try await session.data(for: req)
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw NSError(domain: "ClaudeModuleLoader", code: http.statusCode, userInfo: [
-                NSLocalizedDescriptionKey: "HTTP \(http.statusCode) fetching \(url.lastPathComponent)"
-            ])
+        if let http = response as? HTTPURLResponse {
+            guard (200...299).contains(http.statusCode) else {
+                throw NSError(domain: "ClaudeModuleLoader", code: http.statusCode, userInfo: [
+                    NSLocalizedDescriptionKey: "HTTP \(http.statusCode) fetching \(url.lastPathComponent)"
+                ])
+            }
+            let ctype = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            if ctype.contains("text/html") {
+                throw NSError(domain: "ClaudeModuleLoader", code: -2, userInfo: [
+                    NSLocalizedDescriptionKey: "Expected JS but got HTML (\(http.statusCode)) for \(url.lastPathComponent)"
+                ])
+            }
         }
-        let rawJS = String(decoding: data, as: UTF8.self)
+
+        let rawText = String(decoding: data, as: UTF8.self)
+        // JSON module support (`import ... with { type: "json" }`)
+        if url.pathExtension.lowercased() == "json" {
+            let escapedJSON = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let code = "__exp.default=\(escapedJSON.isEmpty ? "null" : escapedJSON);"
+            let mod = CachedModule(code: code, staticDeps: [], hasTopLevelAwait: false)
+            if let encoded = try? JSONEncoder().encode(mod) {
+                try? encoded.write(to: diskFile, options: .atomic)
+            }
+            return mod
+        }
+
         let transpiled = ClaudeJSTranspiler.transpileModule(
-            source: rawJS,
+            source: rawText,
             moduleURL: urlStr,
             importMap: importMap
         )
-        let mod = CachedModule(code: transpiled.code, staticDeps: transpiled.staticDeps)
-        memoryCache[canon] = mod
+        let mod = CachedModule(
+            code: transpiled.code,
+            staticDeps: transpiled.staticDeps,
+            hasTopLevelAwait: transpiled.hasTopLevelAwait
+        )
         if let encoded = try? JSONEncoder().encode(mod) {
             try? encoded.write(to: diskFile, options: .atomic)
         }
         return mod
     }
 
-    // MARK: - Batch Evaluation in `.page` ContentWorld
+    // MARK: - Batch Evaluation in `.page` ContentWorld with Single-Module Diagnostic Isolation
 
     private func evaluateModules(
         _ modules: [(url: String, module: CachedModule)],
-        canonicalAliasMap: [String: String],
         in webView: WKWebView,
+        controller: ClaudeWebController,
+        state: WebViewState,
         epoch: Int
     ) async throws -> Int {
         var evaluatedCount = 0
-        var batchChunks: [String] = []
+        var batchEntries: [(url: String, canon: String, wrapped: String)] = []
         var batchBytes = 0
-        var batchCanons: [String] = []
 
         func flushBatch() async throws {
-            guard !batchChunks.isEmpty else { return }
-            guard epoch == currentNavEpoch else { return }
-            let script = batchChunks.joined(separator: "\n")
-            _ = try await evalPageJS(script, in: webView)
-            for c in batchCanons {
-                evaluatedInCurrentNav.insert(c)
+            guard !batchEntries.isEmpty else { return }
+            guard epoch == state.navEpoch else { return }
+
+            let script = batchEntries.map(\.wrapped).joined(separator: "\n")
+            do {
+                _ = try await evalPageJS(script, in: webView)
+                for entry in batchEntries {
+                    state.evaluatedCanons.insert(entry.canon)
+                }
+                evaluatedCount += batchEntries.count
+            } catch {
+                // Isolate the exact failing module out of the batch so errors are never masked by WKErrorDomain Code=4
+                if batchEntries.count == 1 {
+                    let modName = URL(string: batchEntries[0].url)?.lastPathComponent ?? batchEntries[0].url
+                    throw NSError(domain: "ClaudeModuleEval", code: -1, userInfo: [
+                        NSLocalizedDescriptionKey: "Eval failed [\(modName)]: \(detailedJSError(error))"
+                    ])
+                }
+                var firstErr: Error?
+                for entry in batchEntries {
+                    guard epoch == state.navEpoch else { return }
+                    do {
+                        _ = try await evalPageJS(entry.wrapped, in: webView)
+                        state.evaluatedCanons.insert(entry.canon)
+                        evaluatedCount += 1
+                    } catch let singleErr {
+                        let modName = URL(string: entry.url)?.lastPathComponent ?? entry.url
+                        let msg = "ModuleEvalSyntax/Runtime [\(modName)]: \(detailedJSError(singleErr))"
+                        if !controller.capturedJSErrors.contains(msg) {
+                            controller.capturedJSErrors.append(msg)
+                        }
+                        if firstErr == nil { firstErr = singleErr }
+                    }
+                }
+                if let firstErr { throw firstErr }
             }
-            evaluatedCount += batchCanons.count
-            batchChunks.removeAll(keepingCapacity: true)
-            batchCanons.removeAll(keepingCapacity: true)
+
+            batchEntries.removeAll(keepingCapacity: true)
             batchBytes = 0
         }
 
         for item in modules {
             let canon = ClaudeJSTranspiler.canonicalKey(item.url)
-            if evaluatedInCurrentNav.contains(canon) { continue }
+            if state.evaluatedCanons.contains(canon) { continue }
 
             let escUrl = Self.jsEscape(item.url)
             let escCanon = Self.jsEscape(canon)
             let aliases = (escUrl == escCanon) ? "[\"\(escUrl)\"]" : "[\"\(escUrl)\",\"\(escCanon)\"]"
+            let runner = item.module.hasTopLevelAwait ? "window.__clRunAsync" : "window.__clRun"
+            let fnHdr = item.module.hasTopLevelAwait ? "async function(__exp)" : "function(__exp)"
             let wrapped = """
-            window.__clRun(\(aliases),function(__exp){
+            \(runner)(\(aliases),\(fnHdr){
             \(item.module.code)
             });
             """
-            if !batchChunks.isEmpty && (batchBytes + wrapped.utf8.count > 900_000 || batchChunks.count >= 8) {
+            if !batchEntries.isEmpty && (batchBytes + wrapped.utf8.count > 900_000 || batchEntries.count >= 8) {
                 try await flushBatch()
             }
-            batchChunks.append(wrapped)
-            batchCanons.append(canon)
+            batchEntries.append((item.url, canon, wrapped))
             batchBytes += wrapped.utf8.count
         }
         try await flushBatch()
         return evaluatedCount
+    }
+
+    private func detailedJSError(_ error: Error) -> String {
+        let ns = error as NSError
+        if let jsMsg = ns.userInfo["WKJavaScriptExceptionMessage"] as? String {
+            let line = ns.userInfo["WKJavaScriptExceptionLineNumber"] as? Int
+            return line != nil ? "\(jsMsg) (line \(line!))" : jsMsg
+        }
+        return error.localizedDescription
     }
 
     private func evalPageJS(_ js: String, in webView: WKWebView) async throws -> Any? {
@@ -304,12 +532,12 @@ final class ClaudeModuleLoader {
         }
     }
 
-    private static func sha256Hex(_ s: String) -> String {
+    private nonisolated static func sha256Hex(_ s: String) -> String {
         let digest = SHA256.hash(data: Data(s.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func jsEscape(_ s: String) -> String {
+    private nonisolated static func jsEscape(_ s: String) -> String {
         s.replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
             .replacingOccurrences(of: "\n", with: "\\n")

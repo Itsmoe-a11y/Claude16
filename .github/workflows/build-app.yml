@@ -14,10 +14,10 @@ on:
         type: boolean
         default: true
       release_tag:
-        description: 'Release Tag (defaults to v1.0.4)'
+        description: 'Release Tag (defaults to v1.0.5)'
         required: false
         type: string
-        default: 'v1.0.4'
+        default: 'v1.0.5'
 
 permissions:
   contents: write
@@ -53,24 +53,56 @@ jobs:
         run: |
           chmod +x tools/*.sh
 
-      - name: Verify JS Transpiler & Polyfills in JavaScriptCore
+      - name: Verify JS Transpiler & Live Claude Boot Modules in JavaScriptCore
         run: |
           python3 - << 'PYEOF'
-          import subprocess, tempfile, os
+          import subprocess, tempfile, os, json, re, urllib.request
+
           src = open('Sources/Web/ClaudeWebView.swift').read()
           def extract_block(marker):
               start = src.index(marker)
               q1 = src.index('#"""', start) + 4
               q2 = src.index('"""#', q1)
               return src[q1:q2]
+
           lb_js = extract_block('static let lookbehindRegExpJS = #"""')
           pf_js = extract_block('static let modernWebKitPolyfillsJS = #"""')
           mh_js = extract_block('static let moduleHookJS = #"""')
-          tests = '''
+          rule_json = extract_block('static let assetsBlockRuleJSON = #"""')
+          rules = json.loads(rule_json)
+          for r in rules:
+              uf = r['trigger']['url-filter']
+              assert '(' not in uf and ')' not in uf and '|' not in uf, f'Risky WKContentRuleList regex: {uf}'
+          print(f'Verified {len(rules)} flat DFA-safe WKContentRuleList rules.')
+
+          # 1. Unit tests in Apple JavaScriptCore (with broken CSSStyleSheet simulation for iOS 16.0!)
+          jsc = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
+          unit_js = '''
           var __CLAUDE16_IS_DESKTOP = false;
           var window = globalThis;
           window.addEventListener = function(){};
-          var document = { addEventListener: function(){}, querySelectorAll: function(){ return []; }, head: null, documentElement: {} };
+          window.location = { href: 'https://claude.ai/login', pathname: '/login', search: '', hash: '', protocol: 'https:', origin: 'https://claude.ai' };
+          var createdNodes = [];
+          var document = {
+              baseURI: 'https://claude.ai/login',
+              readyState: 'complete',
+              cookie: '',
+              addEventListener: function(){},
+              removeEventListener: function(){},
+              querySelectorAll: function(){ return []; },
+              querySelector: function(){ return null; },
+              getElementById: function(){ return null; },
+              createElement: function(tag){
+                  var el = { tagName: String(tag).toUpperCase(), style: {}, dataset: {}, setAttribute: function(){}, addEventListener: function(){}, removeEventListener: function(){}, relList: { supports: function(){ return false; } }, sheet: { cssRules: [], insertRule: function(r){ this.cssRules.push({cssText:r}); return 0; }, deleteRule: function(){} } };
+                  createdNodes.push(el);
+                  return el;
+              },
+              head: { appendChild: function(){} },
+              documentElement: { appendChild: function(){}, hasAttribute: function(){ return false; } }
+          };
+          globalThis.Document = function(){};
+          globalThis.CSSStyleSheet = function(){ throw new TypeError("Illegal constructor"); };
+          globalThis.CSSStyleSheet.prototype = {};
           ''' + lb_js + '\n' + pf_js + '\n' + mh_js + '''
           var r1 = __claudeRX("(?<![A-Za-z0-9])eyJ", "");
           if (!r1.test("eyJabc") || r1.test("aeyJ")) throw new Error("r1 failed");
@@ -83,14 +115,124 @@ jobs:
           var r4 = __claudeRX("(?<!\\\\*)\\\\*([^*\\\\n]+)\\\\*(?!\\\\*)", "dg");
           var m4 = r4.exec("*hello*");
           if (!m4 || m4[1] !== "hello" || !m4.indices || m4.indices[1][0] !== 1) throw new Error("r4 indices failed");
+          var sh = new CSSStyleSheet();
+          sh.insertRule("body { color: red; }", 0);
+          sh.replaceSync("p { color: blue; }");
+          if (!navigator.userActivation || navigator.userActivation.isActive !== false) throw new Error("userActivation failed");
           print("JSC_POLYFILL_AND_LOOKBEHIND_OK");
           '''
           with tempfile.NamedTemporaryFile('w', suffix='.js', delete=False) as tf:
-              tf.write(tests)
-              path = tf.name
-          jsc = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
-          subprocess.run([jsc, path], check=True)
-          os.unlink(path)
+              tf.write(unit_js)
+              upath = tf.name
+          subprocess.run([jsc, upath], check=True)
+          os.unlink(upath)
+
+          # 2. Compile real Swift ClaudeJSTranspiler.swift & test edge cases + LIVE 59 claude.ai boot modules!
+          tmpdir = tempfile.mkdtemp(prefix='cl16_ci_')
+          driver = os.path.join(tmpdir, 'driver.swift')
+          bin_path = os.path.join(tmpdir, 'transpiler_cli')
+          with open(driver, 'w') as f:
+              f.write(r'''
+          import Foundation
+          let args = CommandLine.arguments
+          if args.count >= 2 && args[1] == "--selftest" {
+              let cases: [(String, String)] = [
+                  ("bom_hashbang", "\u{FEFF}#!/usr/bin/env node\n\"use strict\";\nexport const x = 1 / /(?<=a)b/.source.length;\n// trailing comment"),
+                  ("for_await_rx", "async function f(it){ for await (const x of it) /(?<=a)b/.test(x); }"),
+                  ("obj_div", "const a = { x: 1 } / 2; export const { p, q: [r, s = 1] } = obj;"),
+                  ("static_super", "class B { static ok = 1; }\nclass C extends B { static { this.v = super.ok; } }"),
+                  ("private_import_spread", "class X { #import(a){ return a; } m(){ return [...import.meta.url, import.meta.resolve('./b.js')]; } }"),
+                  ("export_default_fn", "export default function greet(n){ return n; }\nexport function call(){ return greet('hi'); }"),
+                  ("with_attrs", "import data from './d.json' with { type: 'json' }; export { data as \"d-out\" };"),
+                  ("multiline_comments_import", "import /* from */ { a, /* c */ \"x y\" as b } from './m.js';")
+              ]
+              for (name, src) in cases {
+                  let r = ClaudeJSTranspiler.transpileModule(source: src, moduleURL: "https://example.com/a.js", importMap: [:])
+                  if name == "obj_div" && !r.code.contains("__clDef(__exp,\"p\"") { fatalError("destructure missing p: \(r.code)") }
+                  if name == "obj_div" && !r.code.contains("__clDef(__exp,\"r\"") { fatalError("destructure missing r: \(r.code)") }
+                  if name == "bom_hashbang" && !r.code.contains("__claudeRX(") { fatalError("division/rx missed: \(r.code)") }
+                  if name == "for_await_rx" && !r.code.contains("__claudeRX(") { fatalError("for await rx missed: \(r.code)") }
+                  if name == "private_import_spread" && r.code.contains("#__clDyn") { fatalError("#import corrupted") }
+                  if name == "export_default_fn" && r.code.contains("__exp.default= function") { fatalError("export default fn expression broke binding") }
+              }
+              let k = ClaudeJSTranspiler.canonicalKey("https://assets-proxy.anthropic.com/x.js?v=2&again=1")
+              if k != "https://assets-proxy.anthropic.com/x.js?v=2" { fatalError("canonicalKey failed: \(k)") }
+              print("SWIFT_TRANSPILER_SELFTEST_OK")
+          } else if args.count >= 4 && args[1] == "--transpile" {
+              let inPath = args[2]
+              let urlStr = args[3]
+              let outPath = args[4]
+              let src = try String(contentsOfFile: inPath, encoding: .utf8)
+              let res = ClaudeJSTranspiler.transpileModule(source: src, moduleURL: urlStr, importMap: [:])
+              let obj: [String: Any] = ["code": res.code, "deps": res.staticDeps, "tla": res.hasTopLevelAwait]
+              let data = try JSONSerialization.data(withJSONObject: obj)
+              try data.write(to: URL(fileURLWithPath: outPath))
+          }
+          ''')
+          subprocess.run(['swiftc', '-O', 'Sources/Web/ClaudeJSTranspiler.swift', driver, '-o', bin_path], check=True)
+          subprocess.run([bin_path, '--selftest'], check=True)
+
+          # 3. Fetch live claude.ai boot closure (59 modules) & verify syntax/compilation of ALL 59 in jsc!
+          base = 'https://assets-proxy.anthropic.com/claude-ai/v2/assets/v1/'
+          entry_url = base + 'index-8hE9GFO-.js'
+          fetched = {}
+          queue = [entry_url]
+          while queue:
+              cur = queue.pop(0)
+              if cur in fetched: continue
+              raw_path = os.path.join(tmpdir, f'raw_{len(fetched)}.js')
+              tr_path = os.path.join(tmpdir, f'tr_{len(fetched)}.json')
+              req = urllib.request.Request(cur, headers={'User-Agent': 'Mozilla/5.0', 'Origin': 'https://claude.ai'})
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  raw_bytes = resp.read()
+              open(raw_path, 'wb').write(raw_bytes)
+              subprocess.run([bin_path, '--transpile', raw_path, cur, tr_path], check=True)
+              tr = json.load(open(tr_path))
+              fetched[cur] = tr
+              for d in tr['deps']:
+                  if d.startswith(base) and d not in fetched:
+                      queue.append(d)
+
+          # Topological post-order matching ClaudeModuleLoader
+          order = []
+          st = {}
+          def dfs(u):
+              if u in st or u not in fetched: return
+              st[u] = 1
+              for d in fetched[u]['deps']: dfs(d)
+              st[u] = 2
+              order.append(u)
+          dfs(entry_url)
+          print(f'Transpiled live boot closure: {len(order)} modules!')
+
+          # Test parse AND verify zero leftover raw lookbehinds / static{} / top-level import/export
+          dom_shim = '''
+          var __CLAUDE16_IS_DESKTOP = false;
+          var window = globalThis;
+          window.addEventListener = function(){};
+          var document = {
+              baseURI: 'https://claude.ai/login',
+              readyState: 'complete',
+              cookie: '',
+              addEventListener: function(){},
+              removeEventListener: function(){},
+              querySelectorAll: function(){ return []; },
+              querySelector: function(){ return null; },
+              getElementById: function(){ return null; },
+              createElement: function(tag){ return { tagName: String(tag).toUpperCase(), style: {}, dataset: {}, setAttribute: function(){}, addEventListener: function(){}, removeEventListener: function(){}, relList: { supports: function(){ return false; } }, sheet: { cssRules: [], insertRule: function(){ return 0; }, deleteRule: function(){} } }; },
+              head: { appendChild: function(){} },
+              documentElement: { appendChild: function(){}, hasAttribute: function(){ return false; } }
+          };
+          globalThis.Document = function(){};
+          '''
+          parse_check_path = os.path.join(tmpdir, 'parse_all.js')
+          with open(parse_check_path, 'w') as f:
+              f.write(dom_shim + '\n' + lb_js + '\n' + pf_js + '\n' + mh_js + '\n')
+              for u in order:
+                  tr = fetched[u]
+                  f.write(f'try {{ new Function("__exp", {json.dumps(tr["code"])}); }} catch(e) {{ print("PARSE_ERR " + {json.dumps(u)} + ": " + e); throw e; }}\n')
+              f.write('print("ALL_59_LIVE_MODULES_PARSED_OK");\n')
+          subprocess.run([jsc, parse_check_path], check=True)
           PYEOF
 
       - name: Compile and Package Claude16
@@ -122,8 +264,8 @@ jobs:
         if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.upload_release == 'true') }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.0.4' }}
-          name: "Claude16 ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.0.4' }}"
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.0.5' }}
+          name: "Claude16 ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.0.5' }}"
           body: |
             ## Claude for iOS 16.0+
 

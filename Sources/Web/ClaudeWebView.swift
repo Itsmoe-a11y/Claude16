@@ -29,28 +29,55 @@ final class ClaudeWebController: NSObject, ObservableObject {
     @Published var htmlSnippet: String = ""
     @Published var navigatorPlatform: String = ""
     @Published var transpiledModulesCount: Int = 0
+    @Published var contentRuleActive: Bool = false
+    @Published var loaderDiagnostics: [String: String] = [:]
 
     let moduleLoader = ClaudeModuleLoader()
     weak var mainWebView: WKWebView?
     fileprivate var currentPreset: WebUserAgentPreset = .safari26
+    private var ruleInstallTask: Task<Bool, Never>?
     private var progressObs: NSKeyValueObservation?
     private var canGoBackObs: NSKeyValueObservation?
     private var canGoForwardObs: NSKeyValueObservation?
     private var urlObs: NSKeyValueObservation?
 
     static let homeURL = URL(string: "https://claude.ai")!
-    private static let cacheFlushVersionKey = "claude16_web_cache_flushed_v104"
+    private static let cacheFlushVersionKey = "claude16_web_cache_flushed_v105"
 
-    private static let assetsBlockRuleJSON = #"""
+    // Flat DFA-safe WebKit WKContentRuleList rules (no optional group quantifiers that can fail URLFilterParser).
+    static let assetsBlockRuleJSON = #"""
     [
       {
         "trigger": {
-          "url-filter": "^https://assets-proxy\\.anthropic\\.com/.*\\.(m?js)(\\?.*)?$",
-          "if-domain": ["*claude.ai"]
+          "url-filter": "^https://assets-proxy\\.anthropic\\.com/.*\\.js$",
+          "resource-type": ["script"],
+          "if-domain": ["*claude.ai", "*claude.com", "*anthropic.com"]
         },
-        "action": {
-          "type": "block"
-        }
+        "action": { "type": "block" }
+      },
+      {
+        "trigger": {
+          "url-filter": "^https://assets-proxy\\.anthropic\\.com/.*\\.js\\?",
+          "resource-type": ["script"],
+          "if-domain": ["*claude.ai", "*claude.com", "*anthropic.com"]
+        },
+        "action": { "type": "block" }
+      },
+      {
+        "trigger": {
+          "url-filter": "^https://assets-proxy\\.anthropic\\.com/.*\\.mjs$",
+          "resource-type": ["script"],
+          "if-domain": ["*claude.ai", "*claude.com", "*anthropic.com"]
+        },
+        "action": { "type": "block" }
+      },
+      {
+        "trigger": {
+          "url-filter": "^https://assets-proxy\\.anthropic\\.com/.*\\.mjs\\?",
+          "resource-type": ["script"],
+          "if-domain": ["*claude.ai", "*claude.com", "*anthropic.com"]
+        },
+        "action": { "type": "block" }
       }
     ]
     """#
@@ -86,8 +113,9 @@ final class ClaudeWebController: NSObject, ObservableObject {
             if !UserDefaults.standard.bool(forKey: Self.cacheFlushVersionKey) {
                 UserDefaults.standard.set(true, forKey: Self.cacheFlushVersionKey)
                 await clearHTTPAndServiceWorkerCaches()
+                moduleLoader.clearCache()
             }
-            await installContentRuleListIfNeeded(on: webView.configuration.userContentController)
+            _ = await ensureContentRuleListInstalled(on: webView.configuration.userContentController)
             webView.customUserAgent = preset.userAgentString
             var req = URLRequest(url: Self.homeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
             req.setValue(preset.userAgentString, forHTTPHeaderField: "User-Agent")
@@ -95,38 +123,61 @@ final class ClaudeWebController: NSObject, ObservableObject {
         }
     }
 
-    private func installContentRuleListIfNeeded(on ucc: WKUserContentController) async {
-        do {
-            let list = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<WKContentRuleList, Error>) in
-                WKContentRuleListStore.default().compileContentRuleList(
-                    forIdentifier: "ClaudeAssetsJSBlockerV1",
-                    encodedContentRuleList: Self.assetsBlockRuleJSON
-                ) { compiled, err in
-                    if let compiled = compiled {
-                        cont.resume(returning: compiled)
-                    } else {
-                        cont.resume(throwing: err ?? NSError(domain: "ClaudeRule", code: -1))
+    @discardableResult
+    private func ensureContentRuleListInstalled(on ucc: WKUserContentController) async -> Bool {
+        if contentRuleActive { return true }
+        if let existing = ruleInstallTask {
+            return await existing.value
+        }
+        let task = Task<Bool, Never> { @MainActor [weak self] in
+            guard let self else { return false }
+            do {
+                let list = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<WKContentRuleList, Error>) in
+                    WKContentRuleListStore.default().compileContentRuleList(
+                        forIdentifier: "ClaudeAssetsJSBlockerV2",
+                        encodedContentRuleList: Self.assetsBlockRuleJSON
+                    ) { compiled, err in
+                        if let compiled = compiled {
+                            cont.resume(returning: compiled)
+                        } else {
+                            cont.resume(throwing: err ?? NSError(domain: "ClaudeRule", code: -1))
+                        }
                     }
                 }
-            }
-            ucc.removeAllContentRuleLists()
-            ucc.add(list)
-        } catch {
-            let msg = "ContentRule compile failed: \(error.localizedDescription)"
-            if !capturedJSErrors.contains(msg) {
-                capturedJSErrors.append(msg)
+                ucc.removeAllContentRuleLists()
+                ucc.add(list)
+                self.contentRuleActive = true
+                return true
+            } catch {
+                self.contentRuleActive = false
+                let msg = "ContentRule compile failed: \(error.localizedDescription)"
+                if !self.capturedJSErrors.contains(msg) {
+                    self.capturedJSErrors.append(msg)
+                }
+                return false
             }
         }
+        ruleInstallTask = task
+        let ok = await task.value
+        if !ok { ruleInstallTask = nil }
+        return ok
     }
 
     func reload() {
         loadError = nil
         outOfDateNoticeDetected = false
         capturedJSErrors.removeAll()
-        if mainWebView?.url == nil {
-            loadHome()
-        } else {
-            mainWebView?.reloadFromOrigin()
+        Task { @MainActor in
+            if let ucc = mainWebView?.configuration.userContentController {
+                _ = await ensureContentRuleListInstalled(on: ucc)
+            }
+            if mainWebView?.url == nil {
+                var req = URLRequest(url: Self.homeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
+                req.setValue(currentPreset.userAgentString, forHTTPHeaderField: "User-Agent")
+                mainWebView?.load(req)
+            } else {
+                mainWebView?.reloadFromOrigin()
+            }
         }
     }
 
@@ -134,9 +185,14 @@ final class ClaudeWebController: NSObject, ObservableObject {
         loadError = nil
         outOfDateNoticeDetected = false
         capturedJSErrors.removeAll()
-        var req = URLRequest(url: Self.homeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
-        req.setValue(currentPreset.userAgentString, forHTTPHeaderField: "User-Agent")
-        mainWebView?.load(req)
+        Task { @MainActor in
+            if let ucc = mainWebView?.configuration.userContentController {
+                _ = await ensureContentRuleListInstalled(on: ucc)
+            }
+            var req = URLRequest(url: Self.homeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
+            req.setValue(currentPreset.userAgentString, forHTTPHeaderField: "User-Agent")
+            mainWebView?.load(req)
+        }
     }
 
     func goBack() {
@@ -155,7 +211,8 @@ final class ClaudeWebController: NSObject, ObservableObject {
         if reloadPage {
             outOfDateNoticeDetected = false
             capturedJSErrors.removeAll()
-            Task {
+            Task { @MainActor in
+                _ = await ensureContentRuleListInstalled(on: wv.configuration.userContentController)
                 await clearHTTPAndServiceWorkerCaches()
                 var req = URLRequest(url: Self.homeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
                 req.setValue(preset.userAgentString, forHTTPHeaderField: "User-Agent")
@@ -180,6 +237,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
 
     func clearCacheAndReload() async {
         await clearHTTPAndServiceWorkerCaches()
+        moduleLoader.clearCache()
         loadHome()
     }
 
@@ -188,6 +246,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
         let types = WKWebsiteDataStore.allWebsiteDataTypes()
         let records = await dataStore.dataRecords(ofTypes: types)
         await dataStore.removeData(ofTypes: types, for: records)
+        moduleLoader.clearCache()
         loadHome()
     }
 
@@ -195,11 +254,19 @@ final class ClaudeWebController: NSObject, ObservableObject {
         guard let webView = mainWebView else { return }
         let js = #"""
         (function() {
+            var rootEl = document.getElementById('root');
+            var csEl = document.getElementById('js-cannot-start');
             return {
                 url: String(window.location.href || ''),
                 title: String(document.title || ''),
+                readyState: String(document.readyState || ''),
                 platform: String(navigator.platform || ''),
                 ua: String(navigator.userAgent || ''),
+                modsCount: window.__clMods ? Object.keys(window.__clMods).length : -1,
+                bootEntries: window.__clBootedEntries ? Object.keys(window.__clBootedEntries).join(', ') : '',
+                importMapCount: window.__clImportMap ? Object.keys(window.__clImportMap).length : -1,
+                rootLen: rootEl ? rootEl.innerHTML.length : -1,
+                cannotStartHidden: csEl ? String(csEl.hidden) : 'none',
                 text: String((document.body && document.body.innerText) ? document.body.innerText.slice(0, 1500) : ''),
                 html: String(document.documentElement ? document.documentElement.outerHTML.slice(0, 2200) : ''),
                 errs: (window.__claude16Errors || []).slice(0, 25)
@@ -214,6 +281,14 @@ final class ClaudeWebController: NSObject, ObservableObject {
                 self.navigatorPlatform = dict["platform"] as? String ?? ""
                 self.visibleTextSnippet = dict["text"] as? String ?? ""
                 self.htmlSnippet = dict["html"] as? String ?? ""
+                self.loaderDiagnostics = [
+                    "readyState": dict["readyState"] as? String ?? "",
+                    "modsCount": "\(dict["modsCount"] ?? -1)",
+                    "importMapCount": "\(dict["importMapCount"] ?? -1)",
+                    "rootLen": "\(dict["rootLen"] ?? -1)",
+                    "cannotStartHidden": dict["cannotStartHidden"] as? String ?? "",
+                    "bootEntries": dict["bootEntries"] as? String ?? ""
+                ]
                 if let errs = dict["errs"] as? [String], !errs.isEmpty {
                     for e in errs where !self.capturedJSErrors.contains(e) {
                         self.capturedJSErrors.append(e)
@@ -233,7 +308,12 @@ final class ClaudeWebController: NSObject, ObservableObject {
         lines.append("Profile: \(currentPreset.label)")
         lines.append("Configured UA: \(currentPreset.userAgentString)")
         lines.append("navigator.platform: \(navigatorPlatform)")
+        lines.append("ContentRule Active: \(contentRuleActive)")
         lines.append("Transpiled Modules Loaded (Session): \(transpiledModulesCount)")
+        if !loaderDiagnostics.isEmpty {
+            let ldiag = loaderDiagnostics.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " | ")
+            lines.append("Loader State: \(ldiag)")
+        }
         lines.append("URL: \(currentURL?.absoluteString ?? "nil")")
         lines.append("Page Title: \(pageTitle)")
         if let status = lastHTTPStatus {
@@ -374,28 +454,96 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
 
         window.__clMods = Object.create(null);
         window.__clImportMap = Object.create(null);
+        window.__clImportMapScopes = Object.create(null);
         window.__clPendingDyn = Object.create(null);
         window.__clBootedEntries = Object.create(null);
         var dynSeq = 1;
+        var inlineSeq = 1;
 
         function canonicalUrl(u) {
             try {
                 var parsed = new URL(u, window.location.href);
-                if (parsed.search === '?again=1') parsed.search = '';
+                if (parsed.search) {
+                    var sp = new URLSearchParams(parsed.search);
+                    if (sp.get('again') === '1') {
+                        sp.delete('again');
+                        var s = sp.toString();
+                        parsed.search = s ? ('?' + s) : '';
+                    }
+                }
                 return parsed.href;
             } catch (_) {
                 return u;
             }
         }
 
+        function lookupImportTable(key, tbl) {
+            if (!tbl) return null;
+            if (Object.prototype.hasOwnProperty.call(tbl, key) && tbl[key]) return tbl[key];
+            var bestPfx = '';
+            var bestTgt = '';
+            var keys = Object.keys(tbl);
+            for (var i = 0; i < keys.length; i++) {
+                var k = keys[i];
+                if (k.length > bestPfx.length && k.charAt(k.length - 1) === '/' && key.indexOf(k) === 0) {
+                    bestPfx = k;
+                    bestTgt = tbl[k];
+                }
+            }
+            return bestPfx ? (bestTgt + key.slice(bestPfx.length)) : null;
+        }
+
+        function resolveImportMap(spec, baseUrl) {
+            var base = baseUrl || (typeof document !== 'undefined' && document.baseURI) || window.location.href;
+            // 1. Check matching scopes (longest matching scope prefix first)
+            var scopeKeys = Object.keys(window.__clImportMapScopes).sort(function(a, b) { return b.length - a.length; });
+            for (var si = 0; si < scopeKeys.length; si++) {
+                var sc = scopeKeys[si];
+                if (base.indexOf(sc) === 0) {
+                    var m1 = lookupImportTable(spec, window.__clImportMapScopes[sc]);
+                    if (m1) return m1;
+                }
+            }
+            // 2. Top-level bare / exact / prefix match
+            var direct = lookupImportTable(spec, window.__clImportMap);
+            if (direct) return direct;
+            // 3. Relative URL resolution, then re-check scopes & imports
+            try {
+                var abs = new URL(spec, base).href;
+                for (var sj = 0; sj < scopeKeys.length; sj++) {
+                    if (base.indexOf(scopeKeys[sj]) === 0) {
+                        var m2 = lookupImportTable(abs, window.__clImportMapScopes[scopeKeys[sj]]);
+                        if (m2) return m2;
+                    }
+                }
+                var mappedAbs = lookupImportTable(abs, window.__clImportMap);
+                return mappedAbs || abs;
+            } catch (_) {
+                return spec;
+            }
+        }
+
+        window.__clResolveMeta = resolveImportMap;
+
+        function ensureMod(key) {
+            var k = canonicalUrl(key);
+            if (window.__clMods[key]) return window.__clMods[key];
+            if (window.__clMods[k]) {
+                window.__clMods[key] = window.__clMods[k];
+                return window.__clMods[k];
+            }
+            var obj = Object.create(null);
+            window.__clMods[key] = obj;
+            window.__clMods[k] = obj;
+            return obj;
+        }
+
         window.__clGet = function(u) {
-            var m = window.__clMods[u];
-            if (m) return m;
-            var mapped = window.__clImportMap[u];
-            if (mapped && window.__clMods[mapped]) return window.__clMods[mapped];
-            var cu = canonicalUrl(u);
+            var resolved = resolveImportMap(u, window.location.href);
+            if (window.__clMods[resolved]) return window.__clMods[resolved];
+            var cu = canonicalUrl(resolved);
             if (window.__clMods[cu]) return window.__clMods[cu];
-            return Object.create(null);
+            return ensureMod(resolved);
         };
 
         window.__clDef = function(exp, name, getter) {
@@ -413,7 +561,7 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
             var keys = Object.keys(src);
             for (var i = 0; i < keys.length; i++) {
                 (function(k) {
-                    if (k !== 'default') {
+                    if (k !== 'default' && !Object.prototype.hasOwnProperty.call(exp, k)) {
                         window.__clDef(exp, k, function() { return src[k]; });
                     }
                 })(keys[i]);
@@ -421,9 +569,16 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
         };
 
         window.__clRun = function(aliases, fn) {
-            var exp = Object.create(null);
+            var exp = null;
+            for (var j = 0; j < aliases.length; j++) {
+                if (window.__clMods[aliases[j]]) { exp = window.__clMods[aliases[j]]; break; }
+                var cu = canonicalUrl(aliases[j]);
+                if (window.__clMods[cu]) { exp = window.__clMods[cu]; break; }
+            }
+            if (!exp) exp = Object.create(null);
             for (var i = 0; i < aliases.length; i++) {
                 window.__clMods[aliases[i]] = exp;
+                window.__clMods[canonicalUrl(aliases[i])] = exp;
             }
             try {
                 fn(exp);
@@ -440,10 +595,33 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
             return exp;
         };
 
+        window.__clRunAsync = function(aliases, fn) {
+            var exp = window.__clRun(aliases, function() {});
+            try {
+                var p = fn(exp);
+                if (p && typeof p.then === 'function') {
+                    p.catch(function(err) {
+                        var msg = 'ModuleAsyncEval(' + (aliases[0] || '') + '): ' + (err && err.stack ? err.stack : String(err));
+                        if (window.__claude16Errors && window.__claude16Errors.length < 30) {
+                            window.__claude16Errors.push(msg.slice(0, 320));
+                        }
+                        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.claudeDiag) {
+                            window.webkit.messageHandlers.claudeDiag.postMessage(msg.slice(0, 320));
+                        }
+                    });
+                }
+            } catch (err) {
+                var msg = 'ModuleEval(' + (aliases[0] || '') + '): ' + (err && err.stack ? err.stack : String(err));
+                if (window.__claude16Errors && window.__claude16Errors.length < 30) {
+                    window.__claude16Errors.push(msg.slice(0, 320));
+                }
+                throw err;
+            }
+            return exp;
+        };
+
         window.__clDyn = function(baseUrl, spec) {
-            var abs = spec;
-            try { abs = new URL(spec, baseUrl).href; } catch (_) {}
-            if (window.__clImportMap[abs]) abs = window.__clImportMap[abs];
+            var abs = resolveImportMap(spec, baseUrl);
             if (window.__clMods[abs]) return Promise.resolve(window.__clMods[abs]);
             var cu = canonicalUrl(abs);
             if (window.__clMods[cu]) return Promise.resolve(window.__clMods[cu]);
@@ -492,29 +670,100 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
             }
         }, true);
 
-        function inspectNode(node) {
-            if (!node || node.nodeType !== 1) return;
-            if (node.tagName === 'SCRIPT') {
-                if (node.type === 'importmap' && node.textContent) {
-                    try {
-                        var parsed = JSON.parse(node.textContent);
-                        if (parsed && parsed.imports) {
-                            var ks = Object.keys(parsed.imports);
-                            for (var i = 0; i < ks.length; i++) {
-                                window.__clImportMap[ks[i]] = parsed.imports[ks[i]];
-                            }
+        function applyImportMapText(rawText) {
+            if (!rawText) return false;
+            try {
+                var parsed = JSON.parse(rawText);
+                var docBase = (typeof document !== 'undefined' && document.baseURI) || window.location.href;
+                var changed = false;
+                if (parsed && parsed.imports) {
+                    var ks = Object.keys(parsed.imports);
+                    for (var i = 0; i < ks.length; i++) {
+                        var val = parsed.imports[ks[i]];
+                        try { val = new URL(val, docBase).href; } catch (_) {}
+                        if (window.__clImportMap[ks[i]] !== val) {
+                            window.__clImportMap[ks[i]] = val;
+                            changed = true;
                         }
-                    } catch (_) {}
+                    }
+                }
+                if (parsed && parsed.scopes) {
+                    var sk = Object.keys(parsed.scopes);
+                    for (var j = 0; j < sk.length; j++) {
+                        var scopeUrl = sk[j];
+                        try { scopeUrl = new URL(scopeUrl, docBase).href; } catch (_) {}
+                        var dst = window.__clImportMapScopes[scopeUrl] || (window.__clImportMapScopes[scopeUrl] = Object.create(null));
+                        var inner = parsed.scopes[sk[j]];
+                        var ik = Object.keys(inner);
+                        for (var m = 0; m < ik.length; m++) {
+                            var iv = inner[ik[m]];
+                            try { iv = new URL(iv, docBase).href; } catch (_) {}
+                            dst[ik[m]] = iv;
+                        }
+                    }
+                }
+                return changed;
+            } catch (_) {
+                return false;
+            }
+        }
+
+        function scanImportMaps() {
+            if (!document || !document.querySelectorAll) return;
+            var maps = document.querySelectorAll('script[type="importmap"]');
+            for (var i = 0; i < maps.length; i++) {
+                applyImportMapText(maps[i].textContent);
+            }
+        }
+
+        function inspectNode(node) {
+            if (!node) return;
+            if (node.nodeType === 3) {
+                var p = node.parentNode;
+                if (p && p.tagName === 'SCRIPT' && p.type === 'importmap') {
+                    if (applyImportMapText(p.textContent)) {
+                        try {
+                            window.webkit.messageHandlers.claudeLoader.postMessage({
+                                type: 'updateImportMap',
+                                url: window.location.href,
+                                importMap: window.__clImportMap
+                            });
+                        } catch (_) {}
+                    }
+                }
+                return;
+            }
+            if (node.nodeType !== 1) return;
+            if (node.tagName === 'SCRIPT') {
+                if (node.type === 'importmap') {
+                    applyImportMapText(node.textContent);
                 } else if (node.src && node.src.indexOf('assets-proxy.anthropic.com') !== -1 && /\.(m?js)(\?|$)/i.test(node.src)) {
                     node.onerror = null;
+                    scanImportMaps();
                     var rawSrc = node.src;
-                    var effectiveSrc = window.__clImportMap[rawSrc] || rawSrc;
+                    var effectiveSrc = resolveImportMap(rawSrc, window.location.href);
                     if (!window.__clBootedEntries[effectiveSrc]) {
                         window.__clBootedEntries[effectiveSrc] = true;
                         try {
                             window.webkit.messageHandlers.claudeLoader.postMessage({
                                 type: 'bootEntry',
                                 url: effectiveSrc,
+                                importMap: window.__clImportMap
+                            });
+                        } catch (_) {}
+                    }
+                } else if (node.type === 'module' && !node.src && node.textContent && !node.dataset.cl16Handled) {
+                    var txt = node.textContent;
+                    if (txt.indexOf('assets-proxy.anthropic.com') !== -1 || txt.indexOf('(?<=') !== -1 || txt.indexOf('(?<!') !== -1 || /\bstatic\s*\{/.test(txt) || /\bimport\b/.test(txt)) {
+                        node.dataset.cl16Handled = '1';
+                        node.textContent = '';
+                        scanImportMaps();
+                        try {
+                            window.webkit.messageHandlers.claudeLoader.postMessage({
+                                type: 'inlineModule',
+                                url: window.location.href,
+                                code: txt,
+                                inlineId: String(inlineSeq++),
                                 importMap: window.__clImportMap
                             });
                         } catch (_) {}
@@ -532,16 +781,22 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
         try {
             var obs = new MutationObserver(function(mutations) {
                 for (var i = 0; i < mutations.length; i++) {
-                    var added = mutations[i].addedNodes;
+                    var mut = mutations[i];
+                    if (mut.type === 'characterData') {
+                        inspectNode(mut.target);
+                        continue;
+                    }
+                    var added = mut.addedNodes;
                     for (var j = 0; j < added.length; j++) {
                         inspectNode(added[j]);
                     }
                 }
             });
-            obs.observe(document, { childList: true, subtree: true });
+            obs.observe(document, { childList: true, subtree: true, characterData: true });
         } catch (_) {}
 
         function scanAll() {
+            scanImportMaps();
             var scripts = document.querySelectorAll('script');
             for (var i = 0; i < scripts.length; i++) {
                 inspectNode(scripts[i]);
@@ -1395,17 +1650,93 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
                 };
             };
         }
-        if (typeof CSSStyleSheet !== 'undefined' && !CSSStyleSheet.prototype.replaceSync) {
-            CSSStyleSheet.prototype.replaceSync = function(text) {
-                try {
-                    while (this.cssRules && this.cssRules.length > 0) this.deleteRule(0);
-                    if (text) this.insertRule('@media all { ' + text + ' }', 0);
-                } catch (_) {}
-            };
-            CSSStyleSheet.prototype.replace = function(text) {
-                this.replaceSync(text);
-                return Promise.resolve(this);
-            };
+        if (typeof CSSStyleSheet !== 'undefined') {
+            var constructibleSheetWorks = false;
+            try { new CSSStyleSheet(); constructibleSheetWorks = true; } catch (_) {}
+            if (!constructibleSheetWorks) {
+                var OrigCSSStyleSheet = CSSStyleSheet;
+                var PatchedCSSStyleSheet = function() {
+                    var styleEl = document.createElement('style');
+                    styleEl.setAttribute('data-cl16-sheet', '1');
+                    var host = document.head || document.documentElement;
+                    if (host) host.appendChild(styleEl);
+                    var sheet = styleEl.sheet;
+                    if (sheet) {
+                        sheet.replaceSync = function(text) {
+                            styleEl.textContent = String(text || '');
+                        };
+                        sheet.replace = function(text) {
+                            styleEl.textContent = String(text || '');
+                            return Promise.resolve(sheet);
+                        };
+                        return sheet;
+                    }
+                    var fallbackRules = [];
+                    return {
+                        cssRules: fallbackRules,
+                        rules: fallbackRules,
+                        insertRule: function(rule, idx) {
+                            var pos = typeof idx === 'number' ? Math.max(0, Math.min(idx, fallbackRules.length)) : 0;
+                            fallbackRules.splice(pos, 0, { cssText: String(rule) });
+                            styleEl.textContent = fallbackRules.map(function(r) { return r.cssText; }).join('\n');
+                            return pos;
+                        },
+                        deleteRule: function(idx) {
+                            if (idx >= 0 && idx < fallbackRules.length) fallbackRules.splice(idx, 1);
+                            styleEl.textContent = fallbackRules.map(function(r) { return r.cssText; }).join('\n');
+                        },
+                        replaceSync: function(text) { styleEl.textContent = String(text || ''); },
+                        replace: function(text) { styleEl.textContent = String(text || ''); return Promise.resolve(this); }
+                    };
+                };
+                PatchedCSSStyleSheet.prototype = OrigCSSStyleSheet.prototype;
+                globalThis.CSSStyleSheet = PatchedCSSStyleSheet;
+            }
+            if (!CSSStyleSheet.prototype.replaceSync) {
+                CSSStyleSheet.prototype.replaceSync = function(text) {
+                    try {
+                        while (this.cssRules && this.cssRules.length > 0) this.deleteRule(0);
+                        if (text) this.insertRule('@media all { ' + text + ' }', 0);
+                    } catch (_) {}
+                };
+                CSSStyleSheet.prototype.replace = function(text) {
+                    this.replaceSync(text);
+                    return Promise.resolve(this);
+                };
+            }
+        }
+        var attachAdoptedPolyfill = function(proto) {
+            if (!proto || ('adoptedStyleSheets' in proto)) return;
+            var store = new WeakMap();
+            Object.defineProperty(proto, 'adoptedStyleSheets', {
+                get: function() {
+                    var arr = store.get(this);
+                    if (!arr) { arr = []; store.set(this, arr); }
+                    return arr;
+                },
+                set: function(list) {
+                    var arr = Array.isArray(list) ? list.slice() : [];
+                    store.set(this, arr);
+                },
+                configurable: true
+            });
+        };
+        if (typeof Document !== 'undefined') attachAdoptedPolyfill(Document.prototype);
+        if (typeof ShadowRoot !== 'undefined') attachAdoptedPolyfill(ShadowRoot.prototype);
+        if (typeof navigator !== 'undefined' && !navigator.userActivation) {
+            try {
+                var uaState = { isActive: false, hasBeenActive: false };
+                var markActive = function() { uaState.isActive = true; uaState.hasBeenActive = true; };
+                if (typeof window !== 'undefined' && window.addEventListener) {
+                    ['pointerdown', 'touchstart', 'keydown', 'mousedown'].forEach(function(ev) {
+                        window.addEventListener(ev, markActive, true);
+                    });
+                }
+                Object.defineProperty(navigator, 'userActivation', {
+                    value: uaState,
+                    configurable: true
+                });
+            } catch (_) {}
         }
         if (typeof Element !== 'undefined' && !Element.prototype.checkVisibility) {
             Element.prototype.checkVisibility = function() {
@@ -1533,15 +1864,17 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
 
             if message.name == "claudeLoader",
                let body = message.body as? [String: Any],
-               let type = body["type"] as? String,
-               let urlStr = body["url"] as? String {
+               let type = body["type"] as? String {
+                let urlStr = body["url"] as? String ?? ""
                 let importMap = body["importMap"] as? [String: String] ?? [:]
                 let callId = body["callId"] as? Int ?? 0
                 Task { @MainActor in
                     guard let wv = message.webView ?? controller.mainWebView else { return }
                     let ua = wv.customUserAgent ?? controller.currentPreset.userAgentString
-                    let epoch = controller.moduleLoader.navigationEpoch
-                    if type == "bootEntry" {
+                    let epoch = controller.moduleLoader.navigationEpoch(for: wv)
+                    if type == "updateImportMap" {
+                        controller.moduleLoader.updateImportMap(importMap, for: wv)
+                    } else if type == "bootEntry" && !urlStr.isEmpty {
                         controller.moduleLoader.handleBootEntry(
                             entryURL: urlStr,
                             importMap: importMap,
@@ -1550,7 +1883,19 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
                             controller: controller,
                             epoch: epoch
                         )
-                    } else if type == "dynamicImport" {
+                    } else if type == "inlineModule", let code = body["code"] as? String {
+                        let inlineId = body["inlineId"] as? String ?? "0"
+                        controller.moduleLoader.handleInlineModule(
+                            code: code,
+                            baseURL: urlStr.isEmpty ? (wv.url?.absoluteString ?? "https://claude.ai/") : urlStr,
+                            inlineId: inlineId,
+                            importMap: importMap,
+                            userAgent: ua,
+                            webView: wv,
+                            controller: controller,
+                            epoch: epoch
+                        )
+                    } else if type == "dynamicImport" && !urlStr.isEmpty {
                         controller.moduleLoader.handleDynamicImport(
                             targetURL: urlStr,
                             callId: callId,
@@ -1576,8 +1921,8 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             Task { @MainActor in
+                controller.moduleLoader.resetForNewNavigation(webView: webView)
                 if webView === controller.mainWebView {
-                    controller.moduleLoader.resetForNewNavigation()
                     controller.transpiledModulesCount = 0
                 }
                 controller.isLoading = true
