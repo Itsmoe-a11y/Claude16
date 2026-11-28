@@ -115,7 +115,7 @@ private struct JSModuleTranspiler {
                     i = end
                     continue
                 }
-                if nc == 0x2A /* /* */ {
+                if nc == 0x2A /* star */ {
                     let end = scanBlockCommentEnd(from: i + 2)
                     appendRange(i..<end)
                     i = end
