@@ -119,6 +119,12 @@ struct ClaudeModelOption: Identifiable, Hashable, Codable {
             supportsThinking: true
         ),
         ClaudeModelOption(
+            id: "claude-opus-4-7",
+            displayName: "Claude Opus 4.7",
+            tagline: "Reasoning & agentic Opus 4.7 release",
+            supportsThinking: true
+        ),
+        ClaudeModelOption(
             id: "claude-sonnet-4-6",
             displayName: "Claude Sonnet 4.6",
             tagline: "Balanced Sonnet 4 series",
