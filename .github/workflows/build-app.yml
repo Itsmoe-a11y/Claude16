@@ -82,6 +82,7 @@ jobs:
           var window = globalThis;
           window.addEventListener = function(){};
           window.location = { href: 'https://claude.ai/login', pathname: '/login', search: '', hash: '', protocol: 'https:', origin: 'https://claude.ai' };
+          var navigator = { userAgent: 'Mozilla/5.0', platform: 'iPhone', maxTouchPoints: 5 };
           var createdNodes = [];
           var document = {
               baseURI: 'https://claude.ai/login',
@@ -101,6 +102,7 @@ jobs:
               documentElement: { appendChild: function(){}, hasAttribute: function(){ return false; } }
           };
           globalThis.Document = function(){};
+          globalThis.ShadowRoot = function(){};
           globalThis.CSSStyleSheet = function(){ throw new TypeError("Illegal constructor"); };
           globalThis.CSSStyleSheet.prototype = {};
           ''' + lb_js + '\n' + pf_js + '\n' + mh_js + '''
@@ -210,6 +212,8 @@ jobs:
           var __CLAUDE16_IS_DESKTOP = false;
           var window = globalThis;
           window.addEventListener = function(){};
+          window.location = { href: 'https://claude.ai/login', pathname: '/login', search: '', hash: '', protocol: 'https:', origin: 'https://claude.ai' };
+          var navigator = { userAgent: 'Mozilla/5.0', platform: 'iPhone', maxTouchPoints: 5 };
           var document = {
               baseURI: 'https://claude.ai/login',
               readyState: 'complete',
@@ -224,6 +228,7 @@ jobs:
               documentElement: { appendChild: function(){}, hasAttribute: function(){ return false; } }
           };
           globalThis.Document = function(){};
+          globalThis.ShadowRoot = function(){};
           '''
           parse_check_path = os.path.join(tmpdir, 'parse_all.js')
           with open(parse_check_path, 'w') as f:
