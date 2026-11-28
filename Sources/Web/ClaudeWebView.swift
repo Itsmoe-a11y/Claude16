@@ -20,7 +20,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
     @Published var outOfDateNoticeDetected = false
     @Published var showingDiagnostics = false
 
-    // Diagnostic telemetry for diagnosing browser compatibility / edge blocks
+    // Diagnostic telemetry for diagnosing browser compatibility / edge / transpiler status
     @Published var lastHTTPStatus: Int?
     @Published var lastResponseHeaders: [String: String] = [:]
     @Published var capturedJSErrors: [String] = []
@@ -28,16 +28,32 @@ final class ClaudeWebController: NSObject, ObservableObject {
     @Published var visibleTextSnippet: String = ""
     @Published var htmlSnippet: String = ""
     @Published var navigatorPlatform: String = ""
+    @Published var transpiledModulesCount: Int = 0
 
+    let moduleLoader = ClaudeModuleLoader()
     weak var mainWebView: WKWebView?
-    private var currentPreset: WebUserAgentPreset = .safari26
+    fileprivate var currentPreset: WebUserAgentPreset = .safari26
     private var progressObs: NSKeyValueObservation?
     private var canGoBackObs: NSKeyValueObservation?
     private var canGoForwardObs: NSKeyValueObservation?
     private var urlObs: NSKeyValueObservation?
 
     static let homeURL = URL(string: "https://claude.ai")!
-    private static let cacheFlushVersionKey = "claude16_web_cache_flushed_v103"
+    private static let cacheFlushVersionKey = "claude16_web_cache_flushed_v104"
+
+    private static let assetsBlockRuleJSON = #"""
+    [
+      {
+        "trigger": {
+          "url-filter": "^https://assets-proxy\\.anthropic\\.com/.*\\.(m?js)(\\?.*)?$",
+          "if-domain": ["*claude.ai"]
+        },
+        "action": {
+          "type": "block"
+        }
+      }
+    ]
+    """#
 
     func configureObservers(for webView: WKWebView, preset: WebUserAgentPreset) {
         self.mainWebView = webView
@@ -71,10 +87,35 @@ final class ClaudeWebController: NSObject, ObservableObject {
                 UserDefaults.standard.set(true, forKey: Self.cacheFlushVersionKey)
                 await clearHTTPAndServiceWorkerCaches()
             }
+            await installContentRuleListIfNeeded(on: webView.configuration.userContentController)
             webView.customUserAgent = preset.userAgentString
             var req = URLRequest(url: Self.homeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
             req.setValue(preset.userAgentString, forHTTPHeaderField: "User-Agent")
             webView.load(req)
+        }
+    }
+
+    private func installContentRuleListIfNeeded(on ucc: WKUserContentController) async {
+        do {
+            let list = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<WKContentRuleList, Error>) in
+                WKContentRuleListStore.default().compileContentRuleList(
+                    forIdentifier: "ClaudeAssetsJSBlockerV1",
+                    encodedContentRuleList: Self.assetsBlockRuleJSON
+                ) { compiled, err in
+                    if let compiled = compiled {
+                        cont.resume(returning: compiled)
+                    } else {
+                        cont.resume(throwing: err ?? NSError(domain: "ClaudeRule", code: -1))
+                    }
+                }
+            }
+            ucc.removeAllContentRuleLists()
+            ucc.add(list)
+        } catch {
+            let msg = "ContentRule compile failed: \(error.localizedDescription)"
+            if !capturedJSErrors.contains(msg) {
+                capturedJSErrors.append(msg)
+            }
         }
     }
 
@@ -161,12 +202,12 @@ final class ClaudeWebController: NSObject, ObservableObject {
                 ua: String(navigator.userAgent || ''),
                 text: String((document.body && document.body.innerText) ? document.body.innerText.slice(0, 1500) : ''),
                 html: String(document.documentElement ? document.documentElement.outerHTML.slice(0, 2200) : ''),
-                errs: (window.__claude16Errors || []).slice(0, 20)
+                errs: (window.__claude16Errors || []).slice(0, 25)
             };
         })();
         """#
-        webView.evaluateJavaScript(js) { [weak self] result, _ in
-            guard let dict = result as? [String: Any] else { return }
+        webView.evaluateJavaScript(js, in: nil, in: .page) { [weak self] result in
+            guard case .success(let val) = result, let dict = val as? [String: Any] else { return }
             Task { @MainActor in
                 guard let self else { return }
                 self.pageTitle = dict["title"] as? String ?? ""
@@ -192,6 +233,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
         lines.append("Profile: \(currentPreset.label)")
         lines.append("Configured UA: \(currentPreset.userAgentString)")
         lines.append("navigator.platform: \(navigatorPlatform)")
+        lines.append("Transpiled Modules Loaded (Session): \(transpiledModulesCount)")
         lines.append("URL: \(currentURL?.absoluteString ?? "nil")")
         lines.append("Page Title: \(pageTitle)")
         if let status = lastHTTPStatus {
@@ -208,7 +250,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
         if capturedJSErrors.isEmpty {
             lines.append("  (none)")
         } else {
-            for e in capturedJSErrors.prefix(15) {
+            for e in capturedJSErrors.prefix(20) {
                 lines.append("  - \(e)")
             }
         }
@@ -250,19 +292,11 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
         prefs.preferredContentMode = userAgentPreset.isDesktop ? .desktop : .mobile
         config.defaultWebpagePreferences = prefs
 
-        config.userContentController.add(WeakScriptMessageHandler(context.coordinator), name: "claudeDiag")
+        let handler = WeakScriptMessageHandler(context.coordinator)
+        config.userContentController.add(handler, name: "claudeDiag")
+        config.userContentController.add(handler, name: "claudeLoader")
 
-        // Inject modern Safari 16.4-26 & ES2023-2026 polyfills + JS error capture at document start
-        let polyfillSource = Self.buildStartScript(isDesktop: userAgentPreset.isDesktop)
-        let polyfillScript = WKUserScript(
-            source: polyfillSource,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: false
-        )
-        config.userContentController.addUserScript(polyfillScript)
-
-        let polishScript = WKUserScript(source: Self.polishCSSJS, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
-        config.userContentController.addUserScript(polishScript)
+        installUserScripts(on: config.userContentController, isDesktop: userAgentPreset.isDesktop)
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.isOpaque = false
@@ -284,23 +318,32 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
             context.coordinator.lastAppliedPreset = userAgentPreset
             let ucc = webView.configuration.userContentController
             ucc.removeAllUserScripts()
-            ucc.addUserScript(WKUserScript(
-                source: Self.buildStartScript(isDesktop: userAgentPreset.isDesktop),
-                injectionTime: .atDocumentStart,
-                forMainFrameOnly: false
-            ))
-            ucc.addUserScript(WKUserScript(
-                source: Self.polishCSSJS,
-                injectionTime: .atDocumentEnd,
-                forMainFrameOnly: true
-            ))
+            installUserScripts(on: ucc, isDesktop: userAgentPreset.isDesktop)
             self.controller.applyUserAgent(userAgentPreset, reloadPage: true)
         } else if webView.customUserAgent != userAgentPreset.userAgentString {
             webView.customUserAgent = userAgentPreset.userAgentString
         }
     }
 
-    // MARK: - iOS 16 WebKit Polyfills + Runtime Error Capture
+    private func installUserScripts(on ucc: WKUserContentController, isDesktop: Bool) {
+        ucc.addUserScript(WKUserScript(
+            source: Self.buildStartScript(isDesktop: isDesktop),
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        ))
+        ucc.addUserScript(WKUserScript(
+            source: Self.moduleHookJS,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
+        ucc.addUserScript(WKUserScript(
+            source: Self.polishCSSJS,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        ))
+    }
+
+    // MARK: - Injected iOS 16 WebKit Scripts
 
     private static let polishCSSJS = """
     (function() {
@@ -310,23 +353,723 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
     })();
     """
 
-    private static func buildStartScript(isDesktop: Bool) -> String {
+    static func buildStartScript(isDesktop: Bool) -> String {
         let desktopFlag = isDesktop ? "true" : "false"
         return """
         (function() {
             var __CLAUDE16_IS_DESKTOP = \(desktopFlag);
+            \(lookbehindRegExpJS)
             \(modernWebKitPolyfillsJS)
         })();
         """
     }
 
-    private static let modernWebKitPolyfillsJS = #"""
+    /// Intercepts claude.ai's <script type="importmap"> and <script type="module" src="https://assets-proxy.anthropic.com/...">
+    /// so Swift's ClaudeModuleLoader fetches, transpiles (lookbehind + static{}), and runs them cleanly via `.page`.
+    static let moduleHookJS = #"""
+    (function() {
+        'use strict';
+        if (window.__clLoaderInstalled) return;
+        window.__clLoaderInstalled = true;
+
+        window.__clMods = Object.create(null);
+        window.__clImportMap = Object.create(null);
+        window.__clPendingDyn = Object.create(null);
+        window.__clBootedEntries = Object.create(null);
+        var dynSeq = 1;
+
+        function canonicalUrl(u) {
+            try {
+                var parsed = new URL(u, window.location.href);
+                if (parsed.search === '?again=1') parsed.search = '';
+                return parsed.href;
+            } catch (_) {
+                return u;
+            }
+        }
+
+        window.__clGet = function(u) {
+            var m = window.__clMods[u];
+            if (m) return m;
+            var mapped = window.__clImportMap[u];
+            if (mapped && window.__clMods[mapped]) return window.__clMods[mapped];
+            var cu = canonicalUrl(u);
+            if (window.__clMods[cu]) return window.__clMods[cu];
+            return Object.create(null);
+        };
+
+        window.__clDef = function(exp, name, getter) {
+            try {
+                Object.defineProperty(exp, name, {
+                    enumerable: true,
+                    configurable: true,
+                    get: getter
+                });
+            } catch (_) {}
+        };
+
+        window.__clReexport = function(exp, src) {
+            if (!src) return;
+            var keys = Object.keys(src);
+            for (var i = 0; i < keys.length; i++) {
+                (function(k) {
+                    if (k !== 'default') {
+                        window.__clDef(exp, k, function() { return src[k]; });
+                    }
+                })(keys[i]);
+            }
+        };
+
+        window.__clRun = function(aliases, fn) {
+            var exp = Object.create(null);
+            for (var i = 0; i < aliases.length; i++) {
+                window.__clMods[aliases[i]] = exp;
+            }
+            try {
+                fn(exp);
+            } catch (err) {
+                var msg = 'ModuleEval(' + (aliases[0] || '') + '): ' + (err && err.stack ? err.stack : String(err));
+                if (window.__claude16Errors && window.__claude16Errors.length < 30) {
+                    window.__claude16Errors.push(msg.slice(0, 320));
+                }
+                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.claudeDiag) {
+                    window.webkit.messageHandlers.claudeDiag.postMessage(msg.slice(0, 320));
+                }
+                throw err;
+            }
+            return exp;
+        };
+
+        window.__clDyn = function(baseUrl, spec) {
+            var abs = spec;
+            try { abs = new URL(spec, baseUrl).href; } catch (_) {}
+            if (window.__clImportMap[abs]) abs = window.__clImportMap[abs];
+            if (window.__clMods[abs]) return Promise.resolve(window.__clMods[abs]);
+            var cu = canonicalUrl(abs);
+            if (window.__clMods[cu]) return Promise.resolve(window.__clMods[cu]);
+
+            return new Promise(function(resolve, reject) {
+                var cid = dynSeq++;
+                window.__clPendingDyn[cid] = { resolve: resolve, reject: reject, url: abs };
+                try {
+                    window.webkit.messageHandlers.claudeLoader.postMessage({
+                        type: 'dynamicImport',
+                        url: abs,
+                        callId: cid,
+                        importMap: window.__clImportMap
+                    });
+                } catch (e) {
+                    delete window.__clPendingDyn[cid];
+                    reject(e);
+                }
+            });
+        };
+
+        window.__clResolveDyn = function(callId, resolvedUrl) {
+            var entry = window.__clPendingDyn[callId];
+            if (!entry) return;
+            delete window.__clPendingDyn[callId];
+            entry.resolve(window.__clGet(resolvedUrl || entry.url));
+        };
+
+        window.__clRejectDyn = function(callId, msg) {
+            var entry = window.__clPendingDyn[callId];
+            if (!entry) return;
+            delete window.__clPendingDyn[callId];
+            entry.reject(new Error(msg || 'Failed to load dynamic module'));
+        };
+
+        // Prevent synthetic error events from WKContentRuleList blocking raw assets-proxy scripts
+        // from triggering claude.ai's __earlyRun error page.
+        window.addEventListener('error', function(e) {
+            var t = e && e.target;
+            if (t && t !== window && (t.tagName === 'SCRIPT' || t.tagName === 'LINK')) {
+                var u = t.src || t.href || '';
+                if (u.indexOf('assets-proxy.anthropic.com') !== -1 && /\.(m?js)(\?|$)/i.test(u)) {
+                    e.stopImmediatePropagation();
+                    e.preventDefault();
+                }
+            }
+        }, true);
+
+        function inspectNode(node) {
+            if (!node || node.nodeType !== 1) return;
+            if (node.tagName === 'SCRIPT') {
+                if (node.type === 'importmap' && node.textContent) {
+                    try {
+                        var parsed = JSON.parse(node.textContent);
+                        if (parsed && parsed.imports) {
+                            var ks = Object.keys(parsed.imports);
+                            for (var i = 0; i < ks.length; i++) {
+                                window.__clImportMap[ks[i]] = parsed.imports[ks[i]];
+                            }
+                        }
+                    } catch (_) {}
+                } else if (node.src && node.src.indexOf('assets-proxy.anthropic.com') !== -1 && /\.(m?js)(\?|$)/i.test(node.src)) {
+                    node.onerror = null;
+                    var rawSrc = node.src;
+                    var effectiveSrc = window.__clImportMap[rawSrc] || rawSrc;
+                    if (!window.__clBootedEntries[effectiveSrc]) {
+                        window.__clBootedEntries[effectiveSrc] = true;
+                        try {
+                            window.webkit.messageHandlers.claudeLoader.postMessage({
+                                type: 'bootEntry',
+                                url: effectiveSrc,
+                                importMap: window.__clImportMap
+                            });
+                        } catch (_) {}
+                    }
+                }
+            }
+            if (node.querySelectorAll) {
+                var inner = node.querySelectorAll('script');
+                for (var j = 0; j < inner.length; j++) {
+                    inspectNode(inner[j]);
+                }
+            }
+        }
+
+        try {
+            var obs = new MutationObserver(function(mutations) {
+                for (var i = 0; i < mutations.length; i++) {
+                    var added = mutations[i].addedNodes;
+                    for (var j = 0; j < added.length; j++) {
+                        inspectNode(added[j]);
+                    }
+                }
+            });
+            obs.observe(document, { childList: true, subtree: true });
+        } catch (_) {}
+
+        function scanAll() {
+            var scripts = document.querySelectorAll('script');
+            for (var i = 0; i < scripts.length; i++) {
+                inspectNode(scripts[i]);
+            }
+        }
+        document.addEventListener('DOMContentLoaded', scanAll);
+        window.addEventListener('load', scanAll);
+    })();
+    """#
+
+    /// Runtime lookbehind assertion compiler (`(?<=...)` and `(?<!...)`) for iOS 16.0 JavaScriptCore.
+    static let lookbehindRegExpJS = #"""
+    (function() {
+        'use strict';
+        var OrigRegExp = globalThis.RegExp;
+        var hasIndicesSupport = false;
+        try { new OrigRegExp('a', 'd'); hasIndicesSupport = true; } catch (_) {}
+        var rxCache = Object.create(null);
+
+        function countOuterCaptures(patSlice) {
+            var c = 0;
+            var idx = 0;
+            var len = patSlice.length;
+            while (idx < len) {
+                var ch = patSlice[idx];
+                if (ch === '\\' && idx + 1 < len) { idx += 2; continue; }
+                if (ch === '[') {
+                    idx++;
+                    if (idx < len && patSlice[idx] === '^') idx++;
+                    if (idx < len && patSlice[idx] === ']') idx++;
+                    while (idx < len) {
+                        if (patSlice[idx] === '\\' && idx + 1 < len) { idx += 2; continue; }
+                        if (patSlice[idx] === ']') { idx++; break; }
+                        idx++;
+                    }
+                    continue;
+                }
+                if (ch === '(') {
+                    if (patSlice[idx + 1] !== '?') c++;
+                    else if (patSlice[idx + 2] === '<' && patSlice[idx + 3] !== '=' && patSlice[idx + 3] !== '!') c++;
+                }
+                idx++;
+            }
+            return c;
+        }
+
+        function parseLookbehinds(pat) {
+            var out = '';
+            var i = 0;
+            var n = pat.length;
+            var origGroupCount = 0;
+            var newGroupCount = 0;
+            var origToNew = [0];
+            var sentinels = [];
+
+            while (i < n) {
+                var c = pat[i];
+                if (c === '\\' && i + 1 < n) {
+                    out += pat.slice(i, i + 2);
+                    i += 2;
+                    continue;
+                }
+                if (c === '[') {
+                    var clsEnd = i + 1;
+                    if (clsEnd < n && pat[clsEnd] === '^') clsEnd++;
+                    if (clsEnd < n && pat[clsEnd] === ']') clsEnd++;
+                    while (clsEnd < n) {
+                        if (pat[clsEnd] === '\\' && clsEnd + 1 < n) { clsEnd += 2; continue; }
+                        if (pat[clsEnd] === ']') { clsEnd++; break; }
+                        clsEnd++;
+                    }
+                    out += pat.slice(i, clsEnd);
+                    i = clsEnd;
+                    continue;
+                }
+                if (c === '(') {
+                    if (pat.slice(i, i + 4) === '(?<=' || pat.slice(i, i + 4) === '(?<!') {
+                        var isNeg = (pat[i + 3] === '!');
+                        var bodyStart = i + 4;
+                        var j = bodyStart;
+                        var depth = 1;
+                        while (j < n && depth > 0) {
+                            var jc = pat[j];
+                            if (jc === '\\' && j + 1 < n) { j += 2; continue; }
+                            if (jc === '[') {
+                                j++;
+                                if (j < n && pat[j] === '^') j++;
+                                if (j < n && pat[j] === ']') j++;
+                                while (j < n) {
+                                    if (pat[j] === '\\' && j + 1 < n) { j += 2; continue; }
+                                    if (pat[j] === ']') { j++; break; }
+                                    j++;
+                                }
+                                continue;
+                            }
+                            if (jc === '(') depth++;
+                            else if (jc === ')') depth--;
+                            j++;
+                        }
+                        var inner = pat.slice(bodyStart, j - 1);
+                        var innerCapCount = countOuterCaptures(inner);
+                        var innerMap = [];
+                        for (var ic = 0; ic < innerCapCount; ic++) {
+                            origGroupCount++;
+                            innerMap.push(origGroupCount);
+                        }
+                        newGroupCount++;
+                        sentinels.push({ newGroupIdx: newGroupCount, negative: isNeg, inner: inner, innerMap: innerMap });
+                        out += '()';
+                        i = j;
+                        continue;
+                    }
+                    if (pat[i + 1] === '?') {
+                        if (pat[i + 2] === '<' && pat[i + 3] !== '=' && pat[i + 3] !== '!') {
+                            origGroupCount++;
+                            newGroupCount++;
+                            origToNew[origGroupCount] = newGroupCount;
+                            var gt = pat.indexOf('>', i + 3);
+                            if (gt !== -1) {
+                                out += pat.slice(i, gt + 1);
+                                i = gt + 1;
+                                continue;
+                            }
+                        }
+                        out += pat.slice(i, i + 2);
+                        i += 2;
+                        continue;
+                    }
+                    origGroupCount++;
+                    newGroupCount++;
+                    origToNew[origGroupCount] = newGroupCount;
+                    out += '(';
+                    i++;
+                    continue;
+                }
+                out += c;
+                i++;
+            }
+
+            // Remap numeric backreferences (\1 .. \99) outside character classes when sentinels shifted group indices
+            if (sentinels.length > 0 && origGroupCount > 0) {
+                var remapped = '';
+                var ri = 0;
+                var rn = out.length;
+                while (ri < rn) {
+                    var rc = out[ri];
+                    if (rc === '[' ) {
+                        var ce = ri + 1;
+                        if (ce < rn && out[ce] === '^') ce++;
+                        if (ce < rn && out[ce] === ']') ce++;
+                        while (ce < rn) {
+                            if (out[ce] === '\\' && ce + 1 < rn) { ce += 2; continue; }
+                            if (out[ce] === ']') { ce++; break; }
+                            ce++;
+                        }
+                        remapped += out.slice(ri, ce);
+                        ri = ce;
+                        continue;
+                    }
+                    if (rc === '\\' && ri + 1 < rn) {
+                        var d1 = out[ri + 1];
+                        if (d1 >= '1' && d1 <= '9') {
+                            var numEnd = ri + 2;
+                            while (numEnd < rn && out[numEnd] >= '0' && out[numEnd] <= '9') numEnd++;
+                            var num = parseInt(out.slice(ri + 1, numEnd), 10);
+                            if (num <= origGroupCount && origToNew[num]) {
+                                remapped += '\\' + origToNew[num];
+                                ri = numEnd;
+                                continue;
+                            }
+                        }
+                        remapped += out.slice(ri, ri + 2);
+                        ri += 2;
+                        continue;
+                    }
+                    remapped += rc;
+                    ri++;
+                }
+                out = remapped;
+            }
+
+            return {
+                stripped: out,
+                origGroupCount: origGroupCount,
+                origToNew: origToNew,
+                sentinels: sentinels
+            };
+        }
+
+        function adaptAnchorsForSuffixTest(inner, wasMultiline) {
+            if (!wasMultiline) return inner;
+            var out = '';
+            var i = 0;
+            var n = inner.length;
+            while (i < n) {
+                var c = inner[i];
+                if (c === '\\' && i + 1 < n) { out += inner.slice(i, i + 2); i += 2; continue; }
+                if (c === '[') {
+                    var ce = i + 1;
+                    if (ce < n && inner[ce] === '^') ce++;
+                    if (ce < n && inner[ce] === ']') ce++;
+                    while (ce < n) {
+                        if (inner[ce] === '\\' && ce + 1 < n) { ce += 2; continue; }
+                        if (inner[ce] === ']') { ce++; break; }
+                        ce++;
+                    }
+                    out += inner.slice(i, ce);
+                    i = ce;
+                    continue;
+                }
+                if (c === '^') { out += '(?:^|\\n)'; i++; continue; }
+                if (c === '$') { out += '(?=\\n|$)'; i++; continue; }
+                out += c;
+                i++;
+            }
+            return out;
+        }
+
+        function buildWrappedRegExp(pattern, flags) {
+            var origFlags = flags ? String(flags) : '';
+            var patStr = String(pattern);
+            if (patStr.indexOf('(?<=') === -1 && patStr.indexOf('(?<!') === -1) {
+                return new OrigRegExp(patStr, origFlags);
+            }
+
+            var key = patStr + '\u0000' + origFlags;
+            var meta = rxCache[key];
+            if (!meta) {
+                var parsed = parseLookbehinds(patStr);
+                var subFlags = origFlags.replace(/[gydm]/g, '');
+                var wasMultiline = origFlags.indexOf('m') !== -1;
+                for (var s = 0; s < parsed.sentinels.length; s++) {
+                    var sent = parsed.sentinels[s];
+                    var adapted = adaptAnchorsForSuffixTest(sent.inner, wasMultiline);
+                    try {
+                        sent.subRe = buildWrappedRegExp('(?:' + adapted + ')$', subFlags);
+                    } catch (_) {
+                        sent.subRe = null;
+                    }
+                }
+                var baseFlags = origFlags.replace(/[gy]/g, '');
+                if (hasIndicesSupport && baseFlags.indexOf('d') === -1) baseFlags += 'd';
+                var searchFlags = baseFlags + 'g';
+                var searchRe;
+                try {
+                    searchRe = new OrigRegExp(parsed.stripped, searchFlags);
+                } catch (_) {
+                    // Safety fallback stripping remaining assertions if unexpected syntax occurred
+                    var safeStripped = patStr.replace(/\(\?<[=!][^)]*\)/g, '');
+                    return new OrigRegExp(safeStripped, origFlags);
+                }
+                meta = { parsed: parsed, searchRe: searchRe, origFlags: origFlags };
+                rxCache[key] = meta;
+            }
+
+            var wantGlobal = origFlags.indexOf('g') !== -1;
+            var wantSticky = origFlags.indexOf('y') !== -1;
+            var wantUnicode = origFlags.indexOf('u') !== -1;
+            var wantIndices = origFlags.indexOf('d') !== -1;
+            var cleanFlags = origFlags.replace(/d/g, '');
+            var wrapper = new OrigRegExp('(?:)', cleanFlags);
+
+            function verifySentinels(str, m, sentCaptures) {
+                var sents = meta.parsed.sentinels;
+                for (var k = 0; k < sents.length; k++) {
+                    var st = sents[k];
+                    if (m[st.newGroupIdx] === undefined) continue;
+                    if (!st.subRe) continue;
+                    var pos = (hasIndicesSupport && m.indices && m.indices[st.newGroupIdx]) ? m.indices[st.newGroupIdx][0] : m.index;
+                    var prefix = str.slice(0, pos);
+                    if (st.innerMap && st.innerMap.length > 0 && !st.negative) {
+                        var sm = st.subRe.exec(prefix);
+                        if (!sm) return false;
+                        for (var im = 0; im < st.innerMap.length; im++) {
+                            sentCaptures[st.innerMap[im]] = sm[im + 1];
+                        }
+                    } else {
+                        var matched = st.subRe.test(prefix);
+                        if (st.negative ? matched : !matched) return false;
+                    }
+                }
+                return true;
+            }
+
+            function formatMatch(m, sentCaptures) {
+                var parsed = meta.parsed;
+                var res = [m[0]];
+                for (var g = 1; g <= parsed.origGroupCount; g++) {
+                    if (sentCaptures && Object.prototype.hasOwnProperty.call(sentCaptures, g)) {
+                        res.push(sentCaptures[g]);
+                    } else if (parsed.origToNew[g] !== undefined) {
+                        res.push(m[parsed.origToNew[g]]);
+                    } else {
+                        res.push(undefined);
+                    }
+                }
+                res.index = m.index;
+                res.input = m.input;
+                res.groups = m.groups;
+                if (wantIndices && m.indices) {
+                    var idxArr = [m.indices[0]];
+                    for (var g2 = 1; g2 <= parsed.origGroupCount; g2++) {
+                        if (parsed.origToNew[g2] !== undefined) {
+                            idxArr.push(m.indices[parsed.origToNew[g2]]);
+                        } else {
+                            idxArr.push(undefined);
+                        }
+                    }
+                    idxArr.groups = m.indices.groups;
+                    res.indices = idxArr;
+                }
+                return res;
+            }
+
+            function stepCursor(str, idx) {
+                if (idx >= str.length) return idx + 1;
+                if (wantUnicode) {
+                    var code = str.charCodeAt(idx);
+                    if (code >= 0xD800 && code <= 0xDBFF && idx + 1 < str.length) {
+                        var low = str.charCodeAt(idx + 1);
+                        if (low >= 0xDC00 && low <= 0xDFFF) return idx + 2;
+                    }
+                }
+                return idx + 1;
+            }
+
+            function runExec(input) {
+                var str = String(input);
+                var cursor = (wantGlobal || wantSticky) ? (wrapper.lastIndex | 0) : 0;
+                if (cursor < 0) cursor = 0;
+                if (cursor > str.length) {
+                    if (wantGlobal || wantSticky) wrapper.lastIndex = 0;
+                    return null;
+                }
+                var re = meta.searchRe;
+                while (cursor <= str.length) {
+                    re.lastIndex = cursor;
+                    var m = re.exec(str);
+                    if (!m) {
+                        if (wantGlobal || wantSticky) wrapper.lastIndex = 0;
+                        return null;
+                    }
+                    if (wantSticky && m.index !== cursor) {
+                        wrapper.lastIndex = 0;
+                        return null;
+                    }
+                    var sentCaptures = Object.create(null);
+                    if (verifySentinels(str, m, sentCaptures)) {
+                        if (wantGlobal || wantSticky) {
+                            wrapper.lastIndex = m.index + m[0].length;
+                        }
+                        return formatMatch(m, sentCaptures);
+                    }
+                    if (wantSticky) {
+                        wrapper.lastIndex = 0;
+                        return null;
+                    }
+                    cursor = stepCursor(str, m.index);
+                }
+                if (wantGlobal || wantSticky) wrapper.lastIndex = 0;
+                return null;
+            }
+
+            Object.defineProperty(wrapper, 'source', { get: function() { return patStr; }, configurable: true });
+            Object.defineProperty(wrapper, 'flags', { get: function() { return origFlags; }, configurable: true });
+            Object.defineProperty(wrapper, 'global', { get: function() { return wantGlobal; }, configurable: true });
+            Object.defineProperty(wrapper, 'ignoreCase', { get: function() { return origFlags.indexOf('i') !== -1; }, configurable: true });
+            Object.defineProperty(wrapper, 'multiline', { get: function() { return origFlags.indexOf('m') !== -1; }, configurable: true });
+            Object.defineProperty(wrapper, 'dotAll', { get: function() { return origFlags.indexOf('s') !== -1; }, configurable: true });
+            Object.defineProperty(wrapper, 'unicode', { get: function() { return wantUnicode; }, configurable: true });
+            Object.defineProperty(wrapper, 'sticky', { get: function() { return wantSticky; }, configurable: true });
+            Object.defineProperty(wrapper, 'hasIndices', { get: function() { return wantIndices; }, configurable: true });
+            wrapper.toString = function() { return '/' + patStr + '/' + origFlags; };
+
+            wrapper.exec = runExec;
+            wrapper.test = function(input) { return runExec(input) !== null; };
+
+            wrapper[Symbol.match] = function(input) {
+                var str = String(input);
+                if (!wantGlobal) return runExec(str);
+                wrapper.lastIndex = 0;
+                var results = [];
+                while (true) {
+                    var m = runExec(str);
+                    if (!m) break;
+                    results.push(m[0]);
+                    if (m[0] === '') wrapper.lastIndex = stepCursor(str, wrapper.lastIndex);
+                }
+                return results.length > 0 ? results : null;
+            };
+
+            wrapper[Symbol.matchAll] = function(input) {
+                var str = String(input);
+                var clone = buildWrappedRegExp(patStr, origFlags);
+                clone.lastIndex = wrapper.lastIndex;
+                return (function*() {
+                    while (true) {
+                        var m = clone.exec(str);
+                        if (!m) break;
+                        yield m;
+                        if (!wantGlobal) break;
+                        if (m[0] === '') clone.lastIndex = stepCursor(str, clone.lastIndex);
+                    }
+                })();
+            };
+
+            wrapper[Symbol.search] = function(input) {
+                var prev = wrapper.lastIndex;
+                var clone = buildWrappedRegExp(patStr, origFlags.replace(/g/g, ''));
+                var m = clone.exec(String(input));
+                wrapper.lastIndex = prev;
+                return m ? m.index : -1;
+            };
+
+            wrapper[Symbol.replace] = function(input, replaceValue) {
+                var str = String(input);
+                var functional = typeof replaceValue === 'function';
+                var repStr = functional ? '' : String(replaceValue);
+                var matches = [];
+                if (wantGlobal) {
+                    wrapper.lastIndex = 0;
+                    while (true) {
+                        var m = runExec(str);
+                        if (!m) break;
+                        matches.push(m);
+                        if (m[0] === '') wrapper.lastIndex = stepCursor(str, wrapper.lastIndex);
+                    }
+                } else {
+                    var single = runExec(str);
+                    if (single) matches.push(single);
+                }
+                if (matches.length === 0) return str;
+                var result = '';
+                var nextPos = 0;
+                for (var i = 0; i < matches.length; i++) {
+                    var mt = matches[i];
+                    if (mt.index < nextPos) continue;
+                    result += str.slice(nextPos, mt.index);
+                    if (functional) {
+                        var args = [mt[0]];
+                        for (var a = 1; a < mt.length; a++) args.push(mt[a]);
+                        args.push(mt.index, str);
+                        if (mt.groups !== undefined) args.push(mt.groups);
+                        result += String(replaceValue.apply(undefined, args));
+                    } else {
+                        result += repStr.replace(/\$(?:\$|&|`|'|(\d\d?)|<([^>]+)>)/g, function(tok, numStr, gName) {
+                            if (tok === '$$') return '$';
+                            if (tok === '$&') return mt[0];
+                            if (tok === '$`') return str.slice(0, mt.index);
+                            if (tok === "$'") return str.slice(mt.index + mt[0].length);
+                            if (gName) return (mt.groups && mt.groups[gName] !== undefined) ? mt.groups[gName] : '';
+                            if (numStr) {
+                                var n = parseInt(numStr, 10);
+                                if (n >= 1 && n < mt.length) return mt[n] === undefined ? '' : mt[n];
+                            }
+                            return tok;
+                        });
+                    }
+                    nextPos = mt.index + mt[0].length;
+                }
+                result += str.slice(nextPos);
+                return result;
+            };
+
+            wrapper[Symbol.split] = function(input, limit) {
+                var str = String(input);
+                var lim = limit === undefined ? 0xFFFFFFFF : (limit >>> 0);
+                if (lim === 0) return [];
+                var splitter = buildWrappedRegExp(patStr, origFlags.replace(/y/g, '') + (wantGlobal ? '' : 'g'));
+                if (str.length === 0) {
+                    var zm = splitter.exec(str);
+                    return zm ? [] : [''];
+                }
+                var out = [];
+                var p = 0;
+                var q = 0;
+                while (q < str.length) {
+                    splitter.lastIndex = q;
+                    var m = splitter.exec(str);
+                    if (!m) break;
+                    var e = m.index + m[0].length;
+                    if (e === p && m[0].length === 0) {
+                        q = stepCursor(str, q);
+                        continue;
+                    }
+                    out.push(str.slice(p, m.index));
+                    if (out.length === lim) return out;
+                    for (var c = 1; c < m.length; c++) {
+                        out.push(m[c]);
+                        if (out.length === lim) return out;
+                    }
+                    p = e;
+                    q = e;
+                }
+                out.push(str.slice(p));
+                return out;
+            };
+
+            return wrapper;
+        }
+
+        globalThis.__claudeRX = buildWrappedRegExp;
+
+        var PatchedRegExp = function(pattern, flags) {
+            if (pattern instanceof OrigRegExp) {
+                var f = flags !== undefined ? flags : pattern.flags;
+                return buildWrappedRegExp(pattern.source, f);
+            }
+            var p = pattern === undefined ? '' : String(pattern);
+            var fl = flags === undefined ? '' : String(flags);
+            if (p.indexOf('(?<=') !== -1 || p.indexOf('(?<!') !== -1) {
+                return buildWrappedRegExp(p, fl);
+            }
+            return new OrigRegExp(pattern, flags);
+        };
+        PatchedRegExp.prototype = OrigRegExp.prototype;
+        try { Object.setPrototypeOf(PatchedRegExp, OrigRegExp); } catch (_) {}
+        globalThis.RegExp = PatchedRegExp;
+    })();
+    """#
+
+    static let modernWebKitPolyfillsJS = #"""
     'use strict';
     function safeRun(fn) {
         try { fn(); } catch (_) {}
     }
 
-    // 0. Capture runtime JS errors, unhandled rejections, and failed script loads
+    // 0. Capture runtime JS errors, unhandled rejections, and resource/CSP errors
     safeRun(function() {
         window.__claude16Errors = window.__claude16Errors || [];
         function reportErr(msg) {
@@ -340,7 +1083,9 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
         }
         window.addEventListener('error', function(e) {
             if (e && e.target && e.target !== window && (e.target.tagName === 'SCRIPT' || e.target.tagName === 'LINK')) {
-                reportErr('ResourceError <' + e.target.tagName + '>: ' + (e.target.src || e.target.href || 'inline'));
+                var u = e.target.src || e.target.href || '';
+                if (u.indexOf('assets-proxy.anthropic.com') !== -1 && /\.(m?js)(\?|$)/i.test(u)) return;
+                reportErr('ResourceError <' + e.target.tagName + '>: ' + (u || 'inline'));
             } else if (e) {
                 reportErr('JSError: ' + e.message + ' @ ' + (e.filename || '') + ':' + (e.lineno || 0) + ':' + (e.colno || 0));
             }
@@ -348,6 +1093,9 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
         window.addEventListener('unhandledrejection', function(e) {
             var r = e && e.reason ? (e.reason.stack || e.reason.message || String(e.reason)) : 'unknown';
             reportErr('UnhandledRejection: ' + r);
+        });
+        document.addEventListener('securitypolicyviolation', function(e) {
+            reportErr('CSPViolation: ' + e.violatedDirective + ' blocked ' + (e.blockedURI || 'inline'));
         });
     });
 
@@ -774,10 +1522,45 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard message.name == "claudeDiag", let msg = message.body as? String else { return }
-            Task { @MainActor in
-                if !controller.capturedJSErrors.contains(msg) {
-                    controller.capturedJSErrors.append(msg)
+            if message.name == "claudeDiag", let msg = message.body as? String {
+                Task { @MainActor in
+                    if !controller.capturedJSErrors.contains(msg) {
+                        controller.capturedJSErrors.append(msg)
+                    }
+                }
+                return
+            }
+
+            if message.name == "claudeLoader",
+               let body = message.body as? [String: Any],
+               let type = body["type"] as? String,
+               let urlStr = body["url"] as? String {
+                let importMap = body["importMap"] as? [String: String] ?? [:]
+                let callId = body["callId"] as? Int ?? 0
+                Task { @MainActor in
+                    guard let wv = message.webView ?? controller.mainWebView else { return }
+                    let ua = wv.customUserAgent ?? controller.currentPreset.userAgentString
+                    let epoch = controller.moduleLoader.navigationEpoch
+                    if type == "bootEntry" {
+                        controller.moduleLoader.handleBootEntry(
+                            entryURL: urlStr,
+                            importMap: importMap,
+                            userAgent: ua,
+                            webView: wv,
+                            controller: controller,
+                            epoch: epoch
+                        )
+                    } else if type == "dynamicImport" {
+                        controller.moduleLoader.handleDynamicImport(
+                            targetURL: urlStr,
+                            callId: callId,
+                            importMap: importMap,
+                            userAgent: ua,
+                            webView: wv,
+                            controller: controller,
+                            epoch: epoch
+                        )
+                    }
                 }
             }
         }
@@ -793,6 +1576,10 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             Task { @MainActor in
+                if webView === controller.mainWebView {
+                    controller.moduleLoader.resetForNewNavigation()
+                    controller.transpiledModulesCount = 0
+                }
                 controller.isLoading = true
                 controller.loadError = nil
                 controller.outOfDateNoticeDetected = false
@@ -809,7 +1596,7 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
                     self?.controller.captureDOMSnapshot()
                 }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
                 Task { @MainActor in
                     self?.controller.captureDOMSnapshot()
                 }
@@ -874,9 +1661,9 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
         ) {
             if navigationResponse.isForMainFrame, let http = navigationResponse.response as? HTTPURLResponse {
                 var interesting: [String: String] = [:]
-                for key in ["Server", "Cf-Mitigated", "Content-Type", "CF-RAY", "Location"] {
+                for key in ["Server", "Cf-Mitigated", "Content-Type", "CF-RAY", "Location", "Content-Security-Policy", "Content-Security-Policy-Report-Only"] {
                     if let val = http.value(forHTTPHeaderField: key) {
-                        interesting[key] = val
+                        interesting[key] = String(val.prefix(240))
                     }
                 }
                 let code = http.statusCode
