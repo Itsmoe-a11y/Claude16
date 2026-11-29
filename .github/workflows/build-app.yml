@@ -14,10 +14,10 @@ on:
         type: boolean
         default: true
       release_tag:
-        description: 'Release Tag (defaults to v1.0.5)'
+        description: 'Release Tag (defaults to v1.0.6)'
         required: false
         type: string
-        default: 'v1.0.5'
+        default: 'v1.0.6'
 
 permissions:
   contents: write
@@ -56,7 +56,7 @@ jobs:
       - name: Verify JS Transpiler & Live Claude Boot Modules in JavaScriptCore
         run: |
           python3 - << 'PYEOF'
-          import subprocess, tempfile, os, json, re, urllib.request
+          import subprocess, tempfile, os, json, re, urllib.request, urllib.parse
 
           src = open('Sources/Web/ClaudeWebView.swift').read()
           def extract_block(marker):
@@ -121,6 +121,8 @@ jobs:
           sh.insertRule("body { color: red; }", 0);
           sh.replaceSync("p { color: blue; }");
           if (!navigator.userActivation || navigator.userActivation.isActive !== false) throw new Error("userActivation failed");
+          var evalRes = eval('window.__clRun(["https://assets-proxy.anthropic.com/x.js"], function(__exp){ __exp.v = 1; });\\n;true;');
+          if (evalRes !== true) throw new Error("evalPageJS ;true; trailer check failed: " + typeof evalRes);
           print("JSC_POLYFILL_AND_LOOKBEHIND_OK");
           '''
           with tempfile.NamedTemporaryFile('w', suffix='.js', delete=False) as tf:
@@ -177,11 +179,13 @@ jobs:
           subprocess.run(['swiftc', '-O', 'Sources/Web/ClaudeJSTranspiler.swift', driver, '-o', bin_path], check=True)
           subprocess.run([bin_path, '--selftest'], check=True)
 
-          # 3. Fetch live claude.ai boot closure (59 modules) & verify syntax/compilation of ALL 59 in jsc!
+          # 3. Fetch live claude.ai closures (index boot + signin + dynamic chunks) & verify syntax/compilation of ALL in jsc!
           base = 'https://assets-proxy.anthropic.com/claude-ai/v2/assets/v1/'
-          entry_url = base + 'index-8hE9GFO-.js'
+          boot_url = base + 'index-8hE9GFO-.js'
+          signin_url = base + 'signin-BfbYhATg.js'
           fetched = {}
-          queue = [entry_url]
+          queue = [boot_url, signin_url]
+          dyn_pat = re.compile(r'(?:__clDyn|import)\(\s*["\'](\.[^"\']+?\.js)["\']')
           while queue:
               cur = queue.pop(0)
               if cur in fetched: continue
@@ -197,8 +201,12 @@ jobs:
               for d in tr['deps']:
                   if d.startswith(base) and d not in fetched:
                       queue.append(d)
+              for m in dyn_pat.finditer(tr['code']):
+                  du = urllib.parse.urljoin(cur, m.group(1))
+                  if du.startswith(base) and du not in fetched:
+                      queue.append(du)
 
-          # Topological post-order matching ClaudeModuleLoader
+          # Topological post-order across all crawled modules (boot + signin + dynamic chunks)
           order = []
           st = {}
           def dfs(u):
@@ -207,8 +215,10 @@ jobs:
               for d in fetched[u]['deps']: dfs(d)
               st[u] = 2
               order.append(u)
-          dfs(entry_url)
-          print(f'Transpiled live boot closure: {len(order)} modules!')
+          for u in list(fetched.keys()):
+              dfs(u)
+          assert len(order) == len(fetched) and len(order) >= 80, f'Unexpected crawled module count: {len(order)}'
+          print(f'Transpiled live closures (boot + signin + dyn chunks): {len(order)} modules!')
 
           # Test parse AND verify zero leftover raw lookbehinds / static{} / top-level import/export
           dom_shim = '''
@@ -242,7 +252,8 @@ jobs:
                       f.write(f'try {{ eval("(async function(__exp){{" + {json.dumps(tr["code"])} + "\\n}})"); }} catch(e) {{ print("PARSE_ERR " + {json.dumps(u)} + ": " + e); throw e; }}\n')
                   else:
                       f.write(f'try {{ new Function("__exp", {json.dumps(tr["code"])}); }} catch(e) {{ print("PARSE_ERR " + {json.dumps(u)} + ": " + e); throw e; }}\n')
-              f.write('print("ALL_59_LIVE_MODULES_PARSED_OK");\n')
+              f.write(f'print("ALL_{len(order)}_LIVE_MODULES_PARSED_OK");\n')
+              f.write('print("ALL_LIVE_MODULES_PARSED_OK");\n')
           subprocess.run([jsc, parse_check_path], check=True)
           PYEOF
 
@@ -275,8 +286,8 @@ jobs:
         if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.upload_release == 'true') }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.0.5' }}
-          name: "Claude16 ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.0.5' }}"
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.0.6' }}
+          name: "Claude16 ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.0.6' }}"
           body: |
             ## Claude for iOS 16.0+
 

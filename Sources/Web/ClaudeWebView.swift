@@ -42,7 +42,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
     private var urlObs: NSKeyValueObservation?
 
     static let homeURL = URL(string: "https://claude.ai")!
-    private static let cacheFlushVersionKey = "claude16_web_cache_flushed_v105"
+    private static let cacheFlushVersionKey = "claude16_web_cache_flushed_v106"
 
     // Flat DFA-safe WebKit WKContentRuleList rules (no optional group quantifiers that can fail URLFilterParser).
     static let assetsBlockRuleJSON = #"""
@@ -167,16 +167,22 @@ final class ClaudeWebController: NSObject, ObservableObject {
         loadError = nil
         outOfDateNoticeDetected = false
         capturedJSErrors.removeAll()
+        if let wv = mainWebView {
+            moduleLoader.resetForNewNavigation(webView: wv)
+        }
         Task { @MainActor in
             if let ucc = mainWebView?.configuration.userContentController {
                 _ = await ensureContentRuleListInstalled(on: ucc)
             }
-            if mainWebView?.url == nil {
-                var req = URLRequest(url: Self.homeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
-                req.setValue(currentPreset.userAgentString, forHTTPHeaderField: "User-Agent")
-                mainWebView?.load(req)
-            } else {
-                mainWebView?.reloadFromOrigin()
+            if let wv = mainWebView {
+                moduleLoader.resetForNewNavigation(webView: wv)
+                if wv.url == nil {
+                    var req = URLRequest(url: Self.homeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
+                    req.setValue(currentPreset.userAgentString, forHTTPHeaderField: "User-Agent")
+                    wv.load(req)
+                } else {
+                    wv.reloadFromOrigin()
+                }
             }
         }
     }
@@ -185,13 +191,19 @@ final class ClaudeWebController: NSObject, ObservableObject {
         loadError = nil
         outOfDateNoticeDetected = false
         capturedJSErrors.removeAll()
+        if let wv = mainWebView {
+            moduleLoader.resetForNewNavigation(webView: wv)
+        }
         Task { @MainActor in
             if let ucc = mainWebView?.configuration.userContentController {
                 _ = await ensureContentRuleListInstalled(on: ucc)
             }
-            var req = URLRequest(url: Self.homeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
-            req.setValue(currentPreset.userAgentString, forHTTPHeaderField: "User-Agent")
-            mainWebView?.load(req)
+            if let wv = mainWebView {
+                moduleLoader.resetForNewNavigation(webView: wv)
+                var req = URLRequest(url: Self.homeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
+                req.setValue(currentPreset.userAgentString, forHTTPHeaderField: "User-Agent")
+                wv.load(req)
+            }
         }
     }
 
@@ -211,9 +223,11 @@ final class ClaudeWebController: NSObject, ObservableObject {
         if reloadPage {
             outOfDateNoticeDetected = false
             capturedJSErrors.removeAll()
+            moduleLoader.resetForNewNavigation(webView: wv)
             Task { @MainActor in
                 _ = await ensureContentRuleListInstalled(on: wv.configuration.userContentController)
                 await clearHTTPAndServiceWorkerCaches()
+                moduleLoader.resetForNewNavigation(webView: wv)
                 var req = URLRequest(url: Self.homeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
                 req.setValue(preset.userAgentString, forHTTPHeaderField: "User-Agent")
                 wv.load(req)
@@ -273,10 +287,15 @@ final class ClaudeWebController: NSObject, ObservableObject {
             };
         })();
         """#
-        webView.evaluateJavaScript(js, in: nil, in: .page) { [weak self] result in
+        webView.evaluateJavaScript(js, in: nil, in: .page) { [weak self, weak webView] result in
             guard case .success(let val) = result, let dict = val as? [String: Any] else { return }
             Task { @MainActor in
                 guard let self else { return }
+                if let urlStr = dict["url"] as? String, !urlStr.isEmpty, let u = URL(string: urlStr) {
+                    self.currentURL = u
+                } else if let wvUrl = webView?.url {
+                    self.currentURL = wvUrl
+                }
                 self.pageTitle = dict["title"] as? String ?? ""
                 self.navigatorPlatform = dict["platform"] as? String ?? ""
                 self.visibleTextSnippet = dict["text"] as? String ?? ""
@@ -1868,7 +1887,7 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
                 let urlStr = body["url"] as? String ?? ""
                 let importMap = body["importMap"] as? [String: String] ?? [:]
                 let callId = body["callId"] as? Int ?? 0
-                Task { @MainActor in
+                MainActor.assumeIsolated {
                     guard let wv = message.webView ?? controller.mainWebView else { return }
                     let ua = wv.customUserAgent ?? controller.currentPreset.userAgentString
                     let epoch = controller.moduleLoader.navigationEpoch(for: wv)
@@ -1920,21 +1939,34 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 controller.moduleLoader.resetForNewNavigation(webView: webView)
                 if webView === controller.mainWebView {
+                    controller.currentURL = webView.url
                     controller.transpiledModulesCount = 0
+                    controller.loaderDiagnostics = [:]
+                    controller.isLoading = true
+                    controller.loadError = nil
+                    controller.outOfDateNoticeDetected = false
                 }
-                controller.isLoading = true
-                controller.loadError = nil
-                controller.outOfDateNoticeDetected = false
+            }
+        }
+
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            MainActor.assumeIsolated {
+                if webView === controller.mainWebView {
+                    controller.currentURL = webView.url
+                }
             }
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            Task { @MainActor in
-                controller.isLoading = false
-                controller.captureDOMSnapshot()
+            MainActor.assumeIsolated {
+                if webView === controller.mainWebView {
+                    controller.currentURL = webView.url
+                    controller.isLoading = false
+                    controller.captureDOMSnapshot()
+                }
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                 Task { @MainActor in
