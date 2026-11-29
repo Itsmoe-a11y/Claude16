@@ -14,10 +14,10 @@ on:
         type: boolean
         default: true
       release_tag:
-        description: 'Release Tag (defaults to v1.0.9)'
+        description: 'Release Tag (defaults to v1.0.10)'
         required: false
         type: string
-        default: 'v1.0.9'
+        default: 'v1.0.10'
 
 permissions:
   contents: write
@@ -68,12 +68,13 @@ jobs:
           lb_js = extract_block('static let lookbehindRegExpJS = #"""')
           pf_js = extract_block('static let modernWebKitPolyfillsJS = #"""')
           mh_js = extract_block('static let moduleHookJS = #"""')
-          rule_json = extract_block('static let assetsBlockRuleJSON = #"""')
-          rules = json.loads(rule_json)
-          for r in rules:
-              uf = r['trigger']['url-filter']
-              assert '(' not in uf and ')' not in uf and '|' not in uf, f'Risky WKContentRuleList regex: {uf}'
-          print(f'Verified {len(rules)} flat DFA-safe WKContentRuleList rules.')
+          for marker in ['static let assetsBlockRuleJSON = #"""', 'static let noThirdPartyBlockRuleJSON = #"""']:
+              rule_json = extract_block(marker)
+              rules = json.loads(rule_json)
+              for r in rules:
+                  uf = r['trigger']['url-filter']
+                  assert '(' not in uf and ')' not in uf and '|' not in uf, f'Risky WKContentRuleList regex: {uf}'
+              print(f'Verified {len(rules)} flat DFA-safe WKContentRuleList rules ({marker}).')
 
           # 1. Unit tests in Apple JavaScriptCore (with broken CSSStyleSheet simulation for iOS 16.0!)
           jsc = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
@@ -191,9 +192,10 @@ jobs:
           base = 'https://assets-proxy.anthropic.com/claude-ai/v2/assets/v1/'
           boot_url = base + 'index-8hE9GFO-.js'
           signin_url = base + 'signin-D_Tf53Tj.js'
+          signin2_url = base + 'signin-CuQks6yQ.js'
           sections_url = base + 'sections-BF0SzrAZ.js'
           fetched = {}
-          queue = [boot_url, signin_url, sections_url]
+          queue = [boot_url, signin_url, signin2_url, sections_url]
           dyn_pat = re.compile(r'__clDyn\("[^"]*",\s*["\'](\.[^"\']+?\.js)["\']')
           while queue:
               cur = queue.pop(0)
@@ -210,7 +212,7 @@ jobs:
               for d in tr['deps']:
                   if d.startswith(base) and d not in fetched:
                       queue.append(d)
-              if cur in (signin_url, sections_url):
+              if cur in (signin_url, signin2_url, sections_url):
                   for m in dyn_pat.finditer(tr['code']):
                       du = urllib.parse.urljoin(cur, m.group(1))
                       if du.startswith(base) and du not in fetched:
@@ -296,8 +298,8 @@ jobs:
         if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.upload_release == 'true') }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.0.9' }}
-          name: "Claude16 ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.0.9' }}"
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.0.10' }}
+          name: "Claude16 ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.0.10' }}"
           body: |
             ## Claude for iOS 16.0+
 

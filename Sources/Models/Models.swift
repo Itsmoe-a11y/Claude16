@@ -81,6 +81,24 @@ enum WebUserAgentPreset: String, CaseIterable, Identifiable {
     }
 }
 
+enum WebCompatMode: String, CaseIterable, Identifiable {
+    case standard
+    case noThirdParty
+    case bootOnly
+    case htmlOnly
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .standard: return "Standard (All Modules)"
+        case .noThirdParty: return "No Captcha / Trackers"
+        case .bootOnly: return "Boot Script Only"
+        case .htmlOnly: return "HTML Only (No Loader)"
+        }
+    }
+}
+
 struct ClaudeModelOption: Identifiable, Hashable, Codable {
     let id: String
     let displayName: String

@@ -8,6 +8,7 @@ struct ContentView: View {
     @AppStorage("app_mode") private var appModeRaw = AppMode.webApp.rawValue
     @AppStorage("appearance_pref") private var appearanceRaw = AppearancePreference.system.rawValue
     @AppStorage("web_ua_preset_v2") private var uaPresetRaw = WebUserAgentPreset.safari26.rawValue
+    @AppStorage("web_compat_mode_v1") private var compatModeRaw = WebCompatMode.standard.rawValue
     @AppStorage("show_web_floating_pill") private var showFloatingPill = true
 
     @State private var showingSettings = false
@@ -25,6 +26,10 @@ struct ContentView: View {
         WebUserAgentPreset(rawValue: uaPresetRaw) ?? .safari26
     }
 
+    private var compatMode: WebCompatMode {
+        WebCompatMode(rawValue: compatModeRaw) ?? .standard
+    }
+
     var body: some View {
         ZStack {
             ClaudeColors.background.ignoresSafeArea()
@@ -36,6 +41,8 @@ struct ContentView: View {
                         controller: webController,
                         userAgentPreset: uaPreset,
                         selectedUAPresetRaw: $uaPresetRaw,
+                        compatMode: compatMode,
+                        selectedCompatModeRaw: $compatModeRaw,
                         showFloatingPill: showFloatingPill,
                         onOpenSettings: { showingSettings = true },
                         onSwitchToNative: { appModeRaw = AppMode.nativeAPI.rawValue }

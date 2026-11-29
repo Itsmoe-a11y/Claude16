@@ -7,6 +7,7 @@ struct SettingsView: View {
     @AppStorage("app_mode") private var appModeRaw = AppMode.webApp.rawValue
     @AppStorage("appearance_pref") private var appearanceRaw = AppearancePreference.system.rawValue
     @AppStorage("web_ua_preset_v2") private var uaPresetRaw = WebUserAgentPreset.safari26.rawValue
+    @AppStorage("web_compat_mode_v1") private var compatModeRaw = WebCompatMode.standard.rawValue
     @AppStorage("show_web_floating_pill") private var showFloatingPill = true
     @AppStorage("selected_model_id") private var selectedModelId = ClaudeModelOption.presets[0].id
     @AppStorage("system_prompt") private var systemPrompt = ""
@@ -56,6 +57,11 @@ struct SettingsView: View {
                     Picker("Browser Profile", selection: $uaPresetRaw) {
                         ForEach(WebUserAgentPreset.allCases) { preset in
                             Text(preset.label).tag(preset.rawValue)
+                        }
+                    }
+                    Picker("Compatibility Mode", selection: $compatModeRaw) {
+                        ForEach(WebCompatMode.allCases) { mode in
+                            Text(mode.label).tag(mode.rawValue)
                         }
                     }
                     Toggle("Show Floating Claude Button", isOn: $showFloatingPill)

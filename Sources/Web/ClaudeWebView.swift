@@ -35,10 +35,14 @@ final class ClaudeWebController: NSObject, ObservableObject {
     let moduleLoader = ClaudeModuleLoader()
     weak var mainWebView: WKWebView?
     fileprivate var currentPreset: WebUserAgentPreset = .safari26
+    var currentCompatMode: WebCompatMode = .standard
     fileprivate var processCrashCount: Int = 0
     fileprivate var lastProcessCrashAt: Date?
     var inFlightModules: [String] = []
     var recentModules: [String] = []
+    var recentFrames: [String] = []
+    var recentScriptEvents: [String] = []
+    private var compiledRuleMode: WebCompatMode?
     private var ruleInstallTask: Task<Bool, Never>?
     private var progressObs: NSKeyValueObservation?
     private var canGoBackObs: NSKeyValueObservation?
@@ -46,7 +50,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
     private var urlObs: NSKeyValueObservation?
 
     static let homeURL = URL(string: "https://claude.ai")!
-    private static let cacheFlushVersionKey = "claude16_web_cache_flushed_v109"
+    private static let cacheFlushVersionKey = "claude16_web_cache_flushed_v110"
 
     // Flat DFA-safe WebKit WKContentRuleList rules (no optional group quantifiers that can fail URLFilterParser).
     static let assetsBlockRuleJSON = #"""
@@ -86,9 +90,82 @@ final class ClaudeWebController: NSObject, ObservableObject {
     ]
     """#
 
-    func configureObservers(for webView: WKWebView, preset: WebUserAgentPreset) {
+    static let noThirdPartyBlockRuleJSON = #"""
+    [
+      {
+        "trigger": {
+          "url-filter": "^https://assets-proxy\\.anthropic\\.com/.*\\.js$",
+          "resource-type": ["script"],
+          "if-domain": ["*claude.ai", "*claude.com", "*anthropic.com"]
+        },
+        "action": { "type": "block" }
+      },
+      {
+        "trigger": {
+          "url-filter": "^https://assets-proxy\\.anthropic\\.com/.*\\.js\\?",
+          "resource-type": ["script"],
+          "if-domain": ["*claude.ai", "*claude.com", "*anthropic.com"]
+        },
+        "action": { "type": "block" }
+      },
+      {
+        "trigger": {
+          "url-filter": "^https://assets-proxy\\.anthropic\\.com/.*\\.mjs$",
+          "resource-type": ["script"],
+          "if-domain": ["*claude.ai", "*claude.com", "*anthropic.com"]
+        },
+        "action": { "type": "block" }
+      },
+      {
+        "trigger": {
+          "url-filter": "^https://assets-proxy\\.anthropic\\.com/.*\\.mjs\\?",
+          "resource-type": ["script"],
+          "if-domain": ["*claude.ai", "*claude.com", "*anthropic.com"]
+        },
+        "action": { "type": "block" }
+      },
+      {
+        "trigger": {
+          "url-filter": "^https://.*\\.hcaptcha\\.com/.*",
+          "if-domain": ["*claude.ai", "*claude.com", "*anthropic.com", "*hcaptcha.com"]
+        },
+        "action": { "type": "block" }
+      },
+      {
+        "trigger": {
+          "url-filter": "^https://s-cdn\\.anthropic\\.com/.*",
+          "if-domain": ["*claude.ai", "*claude.com", "*anthropic.com"]
+        },
+        "action": { "type": "block" }
+      },
+      {
+        "trigger": {
+          "url-filter": "^https://.*\\.intercomcdn\\.com/.*",
+          "if-domain": ["*claude.ai", "*claude.com", "*anthropic.com"]
+        },
+        "action": { "type": "block" }
+      },
+      {
+        "trigger": {
+          "url-filter": "^https://widget\\.intercom\\.io/.*",
+          "if-domain": ["*claude.ai", "*claude.com", "*anthropic.com"]
+        },
+        "action": { "type": "block" }
+      },
+      {
+        "trigger": {
+          "url-filter": "^https://.*\\.datadoghq\\.com/.*",
+          "if-domain": ["*claude.ai", "*claude.com", "*anthropic.com"]
+        },
+        "action": { "type": "block" }
+      }
+    ]
+    """#
+
+    func configureObservers(for webView: WKWebView, preset: WebUserAgentPreset, compatMode: WebCompatMode) {
         self.mainWebView = webView
         self.currentPreset = preset
+        self.currentCompatMode = compatMode
         progressObs = webView.observe(\.estimatedProgress, options: [.new]) { [weak self] wv, _ in
             Task { @MainActor in
                 self?.estimatedProgress = wv.estimatedProgress
@@ -111,8 +188,9 @@ final class ClaudeWebController: NSObject, ObservableObject {
         }
     }
 
-    func initialLoadIfNeeded(webView: WKWebView, preset: WebUserAgentPreset) {
+    func initialLoadIfNeeded(webView: WKWebView, preset: WebUserAgentPreset, compatMode: WebCompatMode) {
         currentPreset = preset
+        currentCompatMode = compatMode
         Task { @MainActor in
             if !UserDefaults.standard.bool(forKey: Self.cacheFlushVersionKey) {
                 UserDefaults.standard.set(true, forKey: Self.cacheFlushVersionKey)
@@ -129,17 +207,25 @@ final class ClaudeWebController: NSObject, ObservableObject {
 
     @discardableResult
     private func ensureContentRuleListInstalled(on ucc: WKUserContentController) async -> Bool {
-        if contentRuleActive { return true }
+        let mode = currentCompatMode
+        if contentRuleActive && compiledRuleMode == mode { return true }
+        if compiledRuleMode != mode {
+            ruleInstallTask = nil
+            contentRuleActive = false
+        }
         if let existing = ruleInstallTask {
             return await existing.value
         }
+        let useNo3P = (mode == .noThirdParty)
+        let ruleId = useNo3P ? "ClaudeAssetsJSBlockerNo3P_V2" : "ClaudeAssetsJSBlockerV2"
+        let ruleJSON = useNo3P ? Self.noThirdPartyBlockRuleJSON : Self.assetsBlockRuleJSON
         let task = Task<Bool, Never> { @MainActor [weak self] in
             guard let self else { return false }
             do {
                 let list = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<WKContentRuleList, Error>) in
                     WKContentRuleListStore.default().compileContentRuleList(
-                        forIdentifier: "ClaudeAssetsJSBlockerV2",
-                        encodedContentRuleList: Self.assetsBlockRuleJSON
+                        forIdentifier: ruleId,
+                        encodedContentRuleList: ruleJSON
                     ) { compiled, err in
                         if let compiled = compiled {
                             cont.resume(returning: compiled)
@@ -150,9 +236,11 @@ final class ClaudeWebController: NSObject, ObservableObject {
                 }
                 ucc.removeAllContentRuleLists()
                 ucc.add(list)
+                self.compiledRuleMode = mode
                 self.contentRuleActive = true
                 return true
             } catch {
+                self.compiledRuleMode = nil
                 self.contentRuleActive = false
                 let msg = "ContentRule compile failed: \(error.localizedDescription)"
                 if !self.capturedJSErrors.contains(msg) {
@@ -227,6 +315,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
         wv.configuration.defaultWebpagePreferences.preferredContentMode = preset.isDesktop ? .desktop : .mobile
         wv.customUserAgent = preset.userAgentString
         if reloadPage {
+            loadError = nil
             outOfDateNoticeDetected = false
             capturedJSErrors.removeAll()
             processCrashCount = 0
@@ -237,6 +326,25 @@ final class ClaudeWebController: NSObject, ObservableObject {
                 moduleLoader.resetForNewNavigation(webView: wv)
                 var req = URLRequest(url: Self.homeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
                 req.setValue(preset.userAgentString, forHTTPHeaderField: "User-Agent")
+                wv.load(req)
+            }
+        }
+    }
+
+    func applyCompatMode(_ mode: WebCompatMode, reloadPage: Bool = true) {
+        currentCompatMode = mode
+        guard let wv = mainWebView else { return }
+        if reloadPage {
+            loadError = nil
+            outOfDateNoticeDetected = false
+            capturedJSErrors.removeAll()
+            processCrashCount = 0
+            moduleLoader.resetForNewNavigation(webView: wv)
+            Task { @MainActor in
+                _ = await ensureContentRuleListInstalled(on: wv.configuration.userContentController)
+                moduleLoader.resetForNewNavigation(webView: wv)
+                var req = URLRequest(url: Self.homeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
+                req.setValue(currentPreset.userAgentString, forHTTPHeaderField: "User-Agent")
                 wv.load(req)
             }
         }
@@ -272,7 +380,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
     }
 
     func captureDOMSnapshot() {
-        guard let webView = mainWebView else { return }
+        guard loadError == nil, let webView = mainWebView, let cur = webView.url, cur.scheme != "about" else { return }
         let js = #"""
         (function() {
             var rootEl = document.getElementById('root');
@@ -298,7 +406,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
             switch result {
             case .failure(let err):
                 Task { @MainActor in
-                    guard let self else { return }
+                    guard let self, self.loadError == nil, self.processCrashCount == 0 else { return }
                     let msg = "Snapshot failed (@ \(webView?.url?.absoluteString ?? "nil")): \(err.localizedDescription)"
                     if !self.capturedJSErrors.contains(msg) {
                         self.capturedJSErrors.append(msg)
@@ -347,10 +455,17 @@ final class ClaudeWebController: NSObject, ObservableObject {
         lines.append("App Version: \(shortVer) (\(buildVer))")
         lines.append("Device iOS: \(UIDevice.current.systemVersion)")
         lines.append("Profile: \(currentPreset.label)")
+        lines.append("Compat Mode: \(currentCompatMode.label)")
         lines.append("Configured UA: \(currentPreset.userAgentString)")
         lines.append("navigator.platform: \(navigatorPlatform)")
         lines.append("ContentRule Active: \(contentRuleActive)")
         lines.append("Transpiled Modules Loaded (Session): \(transpiledModulesCount)")
+        if !recentFrames.isEmpty {
+            lines.append("Recent Subframes: \(recentFrames.joined(separator: " | "))")
+        }
+        if !recentScriptEvents.isEmpty {
+            lines.append("Recent Script Events: \(recentScriptEvents.joined(separator: " | "))")
+        }
         if !loaderDiagnostics.isEmpty {
             let ldiag = loaderDiagnostics.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " | ")
             lines.append("Loader State: \(ldiag)")
@@ -397,6 +512,7 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 struct ClaudeWebViewRepresentable: UIViewRepresentable {
     @ObservedObject var controller: ClaudeWebController
     let userAgentPreset: WebUserAgentPreset
+    let compatMode: WebCompatMode
 
     func makeCoordinator() -> Coordinator {
         Coordinator(controller: controller)
@@ -416,6 +532,7 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
 
         let handler = WeakScriptMessageHandler(context.coordinator)
         config.userContentController.add(handler, name: "claudeDiag")
+        config.userContentController.add(handler, name: "claudeEvent")
         config.userContentController.add(handler, name: "claudeLoader")
 
         installUserScripts(on: config.userContentController, isDesktop: userAgentPreset.isDesktop)
@@ -430,18 +547,24 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
         webView.uiDelegate = context.coordinator
 
         context.coordinator.lastAppliedPreset = userAgentPreset
-        controller.configureObservers(for: webView, preset: userAgentPreset)
-        controller.initialLoadIfNeeded(webView: webView, preset: userAgentPreset)
+        context.coordinator.lastAppliedCompatMode = compatMode
+        controller.configureObservers(for: webView, preset: userAgentPreset, compatMode: compatMode)
+        controller.initialLoadIfNeeded(webView: webView, preset: userAgentPreset, compatMode: compatMode)
         return webView
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
         if context.coordinator.lastAppliedPreset != userAgentPreset {
             context.coordinator.lastAppliedPreset = userAgentPreset
+            context.coordinator.lastAppliedCompatMode = compatMode
             let ucc = webView.configuration.userContentController
             ucc.removeAllUserScripts()
             installUserScripts(on: ucc, isDesktop: userAgentPreset.isDesktop)
+            self.controller.currentCompatMode = compatMode
             self.controller.applyUserAgent(userAgentPreset, reloadPage: true)
+        } else if context.coordinator.lastAppliedCompatMode != compatMode {
+            context.coordinator.lastAppliedCompatMode = compatMode
+            self.controller.applyCompatMode(compatMode, reloadPage: true)
         } else if webView.customUserAgent != userAgentPreset.userAgentString {
             webView.customUserAgent = userAgentPreset.userAgentString
         }
@@ -792,6 +915,15 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
                                 url: effectiveSrc,
                                 importMap: window.__clImportMap
                             });
+                        } catch (_) {}
+                    }
+                } else if (node.src) {
+                    if (!node.dataset.cl16Seen) {
+                        node.dataset.cl16Seen = '1';
+                        try {
+                            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.claudeEvent) {
+                                window.webkit.messageHandlers.claudeEvent.postMessage('ExtScript:' + String(node.src).slice(0, 120));
+                            }
                         } catch (_) {}
                     }
                 } else if (node.type === 'module' && !node.src && node.textContent && !node.dataset.cl16Handled) {
@@ -1810,16 +1942,29 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
         if (typeof window !== 'undefined' && !window.requestIdleCallback) {
             window.requestIdleCallback = function(cb, opts) {
                 var start = Date.now();
+                var delay = (opts && typeof opts.timeout === 'number' && opts.timeout > 0)
+                    ? Math.max(40, Math.min(opts.timeout, 250))
+                    : 120;
                 return setTimeout(function() {
                     cb({ didTimeout: false, timeRemaining: function() { return Math.max(0, 50 - (Date.now() - start)); } });
-                }, (opts && opts.timeout) ? Math.min(opts.timeout, 16) : 1);
+                }, delay);
             };
             window.cancelIdleCallback = function(id) { clearTimeout(id); };
         }
         if (typeof globalThis !== 'undefined' && !globalThis.scheduler) {
             globalThis.scheduler = {
                 yield: function() { return new Promise(function(res) { setTimeout(res, 0); }); },
-                postTask: function(fn) { return Promise.resolve().then(fn); }
+                postTask: function(fn, opts) {
+                    var delay = (opts && typeof opts.delay === 'number' && opts.delay > 0) ? Math.min(opts.delay, 5000) : 0;
+                    if (delay > 0) {
+                        return new Promise(function(res, rej) {
+                            setTimeout(function() {
+                                try { res(fn()); } catch (err) { rej(err); }
+                            }, delay);
+                        });
+                    }
+                    return Promise.resolve().then(fn);
+                }
             };
         } else if (typeof globalThis !== 'undefined' && globalThis.scheduler && !globalThis.scheduler.yield) {
             globalThis.scheduler.yield = function() { return new Promise(function(res) { setTimeout(res, 0); }); };
@@ -1859,16 +2004,21 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
         }
     });
 
-    // 11. Guard iOS 16.0 WebKit against nested blob module Workers (code-cache / ant-rum-worker)
+    // 11. Guard iOS 16.0 WebKit against module Workers & capture Worker/IDB crash breadcrumbs
     safeRun(function() {
         if (typeof globalThis.Worker === 'function') {
             var OrigWorker = globalThis.Worker;
             var PatchedWorker = function(scriptURL, options) {
                 var u = String(scriptURL || '');
-                var isModBlob = options && options.type === 'module' && u.indexOf('blob:') === 0;
+                var isMod = options && options.type === 'module';
                 var wname = options && options.name ? String(options.name) : '';
-                if (isModBlob && (wname === 'code-cache' || wname === 'ant-rum-worker')) {
-                    throw new TypeError('Module blob Worker skipped on iOS 16: ' + wname);
+                try {
+                    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.claudeEvent) {
+                        window.webkit.messageHandlers.claudeEvent.postMessage('Worker:' + (isMod ? 'mod:' : '') + (wname || u.slice(0, 80)));
+                    }
+                } catch (_) {}
+                if (isMod) {
+                    throw new TypeError('Module Worker skipped on iOS 16: ' + (wname || u.slice(0, 60)));
                 }
                 return options !== undefined ? new OrigWorker(scriptURL, options) : new OrigWorker(scriptURL);
             };
@@ -1876,12 +2026,24 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
             try { Object.setPrototypeOf(PatchedWorker, OrigWorker); } catch (_) {}
             globalThis.Worker = PatchedWorker;
         }
+        if (typeof indexedDB !== 'undefined' && typeof indexedDB.open === 'function') {
+            var origIDBOpen = indexedDB.open.bind(indexedDB);
+            indexedDB.open = function(name) {
+                try {
+                    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.claudeEvent) {
+                        window.webkit.messageHandlers.claudeEvent.postMessage('IDB.open:' + String(name || ''));
+                    }
+                } catch (_) {}
+                return origIDBOpen.apply(this, arguments);
+            };
+        }
     });
     """#
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler {
         let controller: ClaudeWebController
         var lastAppliedPreset: WebUserAgentPreset?
+        var lastAppliedCompatMode: WebCompatMode?
         private var pendingDownloadURL: URL?
 
         private let inAppHostSuffixes = [
@@ -1915,9 +2077,21 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             if message.name == "claudeDiag", let msg = message.body as? String {
-                Task { @MainActor in
+                MainActor.assumeIsolated {
                     if !controller.capturedJSErrors.contains(msg) {
                         controller.capturedJSErrors.append(msg)
+                    }
+                }
+                return
+            }
+
+            if message.name == "claudeEvent", let ev = message.body as? String {
+                MainActor.assumeIsolated {
+                    if message.webView === controller.mainWebView {
+                        controller.recentScriptEvents.append(ev)
+                        if controller.recentScriptEvents.count > 12 {
+                            controller.recentScriptEvents.removeFirst(controller.recentScriptEvents.count - 12)
+                        }
                     }
                 }
                 return
@@ -1988,6 +2162,8 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
                     controller.transpiledModulesCount = 0
                     controller.inFlightModules = []
                     controller.recentModules = []
+                    controller.recentFrames = []
+                    controller.recentScriptEvents = []
                     controller.loaderDiagnostics = [:]
                     controller.isLoading = true
                     controller.loadError = nil
@@ -2038,7 +2214,9 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
                 let last = controller.currentURL?.absoluteString ?? "nil"
                 let inflight = controller.inFlightModules.joined(separator: ",")
                 let recent = controller.recentModules.suffix(6).joined(separator: ",")
-                let msg = "WebContent terminated @ \(last) (mods=\(controller.transpiledModulesCount), inFlight=[\(inflight)], recent=[\(recent)])"
+                let frames = controller.recentFrames.suffix(4).joined(separator: ",")
+                let events = controller.recentScriptEvents.suffix(5).joined(separator: ",")
+                let msg = "WebContent terminated @ \(last) (mods=\(controller.transpiledModulesCount), inFlight=[\(inflight)], recent=[\(recent)], frames=[\(frames)], events=[\(events)])"
                 if !controller.capturedJSErrors.contains(msg) {
                     controller.capturedJSErrors.append(msg)
                 }
@@ -2089,6 +2267,16 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
             }
 
             let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+            if !isMainFrame, webView === controller.mainWebView {
+                let frameTag = (url.host ?? scheme) + url.path
+                MainActor.assumeIsolated {
+                    let shortTag = String(frameTag.prefix(90))
+                    controller.recentFrames.append(shortTag)
+                    if controller.recentFrames.count > 8 {
+                        controller.recentFrames.removeFirst(controller.recentFrames.count - 8)
+                    }
+                }
+            }
             if isMainFrame && navigationAction.navigationType == .linkActivated && !shouldStayInApp(url: url) {
                 UIApplication.shared.open(url)
                 decisionHandler(.cancel)
@@ -2354,6 +2542,8 @@ struct ClaudeWebModeView: View {
     @ObservedObject var controller: ClaudeWebController
     let userAgentPreset: WebUserAgentPreset
     @Binding var selectedUAPresetRaw: String
+    let compatMode: WebCompatMode
+    @Binding var selectedCompatModeRaw: String
     let showFloatingPill: Bool
     let onOpenSettings: () -> Void
     let onSwitchToNative: () -> Void
@@ -2367,7 +2557,8 @@ struct ClaudeWebModeView: View {
 
             ClaudeWebViewRepresentable(
                 controller: controller,
-                userAgentPreset: userAgentPreset
+                userAgentPreset: userAgentPreset,
+                compatMode: compatMode
             )
             .ignoresSafeArea(edges: .bottom)
 
@@ -2478,6 +2669,50 @@ struct ClaudeWebModeView: View {
                                 .clipShape(Capsule())
                         }
                     }
+
+                    HStack(spacing: 10) {
+                        if compatMode != .noThirdParty {
+                            Button {
+                                selectedCompatModeRaw = WebCompatMode.noThirdParty.rawValue
+                            } label: {
+                                Text("Try No Captcha Mode")
+                                    .font(ClaudeFonts.sans(13, weight: .medium))
+                                    .foregroundColor(ClaudeColors.textPrimary)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(ClaudeColors.surface)
+                                    .overlay(Capsule().stroke(ClaudeColors.border, lineWidth: 1))
+                                    .clipShape(Capsule())
+                            }
+                        } else if userAgentPreset.isDesktop {
+                            Button {
+                                selectedUAPresetRaw = WebUserAgentPreset.safari26.rawValue
+                            } label: {
+                                Text("Try Mobile Safari")
+                                    .font(ClaudeFonts.sans(13, weight: .medium))
+                                    .foregroundColor(ClaudeColors.textPrimary)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(ClaudeColors.surface)
+                                    .overlay(Capsule().stroke(ClaudeColors.border, lineWidth: 1))
+                                    .clipShape(Capsule())
+                            }
+                        }
+
+                        Button {
+                            controller.captureDOMSnapshot()
+                            controller.showingDiagnostics = true
+                        } label: {
+                            Text("Page Diagnostics")
+                                .font(ClaudeFonts.sans(13, weight: .medium))
+                                .foregroundColor(ClaudeColors.textSecondary)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(ClaudeColors.surface)
+                                .overlay(Capsule().stroke(ClaudeColors.border, lineWidth: 1))
+                                .clipShape(Capsule())
+                        }
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(ClaudeColors.background)
@@ -2567,6 +2802,21 @@ struct ClaudeWebModeView: View {
                         HStack {
                             Text(preset.label)
                             if userAgentPreset == preset {
+                                Image("anthropicon_check")
+                            }
+                        }
+                    }
+                }
+            }
+
+            Menu("Compatibility Mode") {
+                ForEach(WebCompatMode.allCases) { mode in
+                    Button {
+                        selectedCompatModeRaw = mode.rawValue
+                    } label: {
+                        HStack {
+                            Text(mode.label)
+                            if compatMode == mode {
                                 Image("anthropicon_check")
                             }
                         }
