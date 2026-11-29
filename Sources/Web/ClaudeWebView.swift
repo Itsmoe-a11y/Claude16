@@ -37,6 +37,8 @@ final class ClaudeWebController: NSObject, ObservableObject {
     fileprivate var currentPreset: WebUserAgentPreset = .safari26
     fileprivate var processCrashCount: Int = 0
     fileprivate var lastProcessCrashAt: Date?
+    var inFlightModules: [String] = []
+    var recentModules: [String] = []
     private var ruleInstallTask: Task<Bool, Never>?
     private var progressObs: NSKeyValueObservation?
     private var canGoBackObs: NSKeyValueObservation?
@@ -44,7 +46,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
     private var urlObs: NSKeyValueObservation?
 
     static let homeURL = URL(string: "https://claude.ai")!
-    private static let cacheFlushVersionKey = "claude16_web_cache_flushed_v107"
+    private static let cacheFlushVersionKey = "claude16_web_cache_flushed_v108"
 
     // Flat DFA-safe WebKit WKContentRuleList rules (no optional group quantifiers that can fail URLFilterParser).
     static let assetsBlockRuleJSON = #"""
@@ -449,7 +451,7 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
         ucc.addUserScript(WKUserScript(
             source: Self.buildStartScript(isDesktop: isDesktop),
             injectionTime: .atDocumentStart,
-            forMainFrameOnly: false
+            forMainFrameOnly: true
         ))
         ucc.addUserScript(WKUserScript(
             source: Self.moduleHookJS,
@@ -1984,6 +1986,8 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
                 if webView === controller.mainWebView {
                     controller.currentURL = webView.url
                     controller.transpiledModulesCount = 0
+                    controller.inFlightModules = []
+                    controller.recentModules = []
                     controller.loaderDiagnostics = [:]
                     controller.isLoading = true
                     controller.loadError = nil
@@ -2032,14 +2036,16 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
             MainActor.assumeIsolated {
                 controller.moduleLoader.resetForNewNavigation(webView: webView)
                 let last = controller.currentURL?.absoluteString ?? "nil"
-                let msg = "WebContent process terminated @ \(last) (modsLoaded=\(controller.transpiledModulesCount))"
+                let inflight = controller.inFlightModules.joined(separator: ",")
+                let recent = controller.recentModules.suffix(6).joined(separator: ",")
+                let msg = "WebContent terminated @ \(last) (mods=\(controller.transpiledModulesCount), inFlight=[\(inflight)], recent=[\(recent)])"
                 if !controller.capturedJSErrors.contains(msg) {
                     controller.capturedJSErrors.append(msg)
                 }
                 if webView === controller.mainWebView {
                     controller.isLoading = false
                     let now = Date()
-                    if controller.processCrashCount < 2,
+                    if controller.processCrashCount < 1,
                        controller.lastProcessCrashAt.map({ now.timeIntervalSince($0) > 4 }) ?? true {
                         controller.processCrashCount += 1
                         controller.lastProcessCrashAt = now

@@ -480,11 +480,27 @@ final class ClaudeModuleLoader {
                 ])
             }
 
+            let batchNames = batchEntries.map { URL(string: $0.url)?.lastPathComponent ?? $0.url }
+            if webView === controller.mainWebView {
+                controller.inFlightModules = batchNames
+            }
+            defer {
+                if webView === controller.mainWebView {
+                    controller.inFlightModules = []
+                }
+            }
+
             let script = batchEntries.map(\.wrapped).joined(separator: "\n")
             do {
                 _ = try await evalPageJS(script, in: webView)
                 for entry in batchEntries {
                     state.evaluatedCanons.insert(entry.canon)
+                }
+                if webView === controller.mainWebView {
+                    controller.recentModules.append(contentsOf: batchNames)
+                    if controller.recentModules.count > 16 {
+                        controller.recentModules.removeFirst(controller.recentModules.count - 16)
+                    }
                 }
                 evaluatedCount += batchEntries.count
             } catch {
@@ -535,7 +551,8 @@ final class ClaudeModuleLoader {
             \(item.module.code)
             });
             """
-            if !batchEntries.isEmpty && (batchBytes + wrapped.utf8.count > 900_000 || batchEntries.count >= 8) {
+            let maxBatch = (controller.transpiledModulesCount + evaluatedCount) < 40 ? 1 : 8
+            if !batchEntries.isEmpty && (batchBytes + wrapped.utf8.count > 900_000 || batchEntries.count >= maxBatch) {
                 try await flushBatch()
             }
             batchEntries.append((item.url, canon, wrapped))
