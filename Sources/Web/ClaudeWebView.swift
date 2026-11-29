@@ -46,7 +46,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
     private var urlObs: NSKeyValueObservation?
 
     static let homeURL = URL(string: "https://claude.ai")!
-    private static let cacheFlushVersionKey = "claude16_web_cache_flushed_v108"
+    private static let cacheFlushVersionKey = "claude16_web_cache_flushed_v109"
 
     // Flat DFA-safe WebKit WKContentRuleList rules (no optional group quantifiers that can fail URLFilterParser).
     static let assetsBlockRuleJSON = #"""

@@ -539,6 +539,13 @@ final class ClaudeModuleLoader {
         for item in modules {
             let canon = ClaudeJSTranspiler.canonicalKey(item.url)
             if state.evaluatedCanons.contains(canon) { continue }
+            let modFile = URL(string: item.url)?.lastPathComponent ?? ""
+            // Landing-page marketing sections bundle triggers iOS 16.0 WebContent crash during autoplay hero/video/DOM hydration;
+            // sign-in buttons/auth flows live exclusively in signin-*.js and do not depend on sections-*.js.
+            if modFile.hasPrefix("sections-") && modFile.hasSuffix(".js") {
+                state.evaluatedCanons.insert(canon)
+                continue
+            }
 
             let escUrl = Self.jsEscape(item.url)
             let escCanon = Self.jsEscape(canon)
