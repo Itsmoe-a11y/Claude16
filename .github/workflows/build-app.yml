@@ -185,7 +185,7 @@ jobs:
           signin_url = base + 'signin-BfbYhATg.js'
           fetched = {}
           queue = [boot_url, signin_url]
-          dyn_pat = re.compile(r'(?:__clDyn|import)\(\s*["\'](\.[^"\']+?\.js)["\']')
+          dyn_pat = re.compile(r'__clDyn\("[^"]*",\s*["\'](\.[^"\']+?\.js)["\']')
           while queue:
               cur = queue.pop(0)
               if cur in fetched: continue
@@ -201,10 +201,11 @@ jobs:
               for d in tr['deps']:
                   if d.startswith(base) and d not in fetched:
                       queue.append(d)
-              for m in dyn_pat.finditer(tr['code']):
-                  du = urllib.parse.urljoin(cur, m.group(1))
-                  if du.startswith(base) and du not in fetched:
-                      queue.append(du)
+              if cur == signin_url:
+                  for m in dyn_pat.finditer(tr['code']):
+                      du = urllib.parse.urljoin(cur, m.group(1))
+                      if du.startswith(base) and du not in fetched:
+                          queue.append(du)
 
           # Topological post-order across all crawled modules (boot + signin + dynamic chunks)
           order = []
