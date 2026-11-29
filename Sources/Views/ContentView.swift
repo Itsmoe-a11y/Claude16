@@ -1,11 +1,19 @@
 import SwiftUI
 
 struct ContentView: View {
-    @StateObject private var conversationStore = ConversationStore()
+    @StateObject private var accountConversationStore = ConversationStore(
+        filename: "account_conversations.json",
+        defaultModelId: ClaudeModelOption.accountAutoModelId
+    )
+    @StateObject private var apiConversationStore = ConversationStore(
+        filename: "conversations.json",
+        defaultModelId: ClaudeModelOption.presets[0].id
+    )
     @StateObject private var webController = ClaudeWebController()
     @ObservedObject private var modelCatalog = ModelCatalogStore.shared
+    @ObservedObject private var accountStore = ClaudeAccountStore.shared
 
-    @AppStorage("app_mode") private var appModeRaw = AppMode.webApp.rawValue
+    @AppStorage("app_mode_v2") private var appModeRaw = AppMode.resolveInitialModeRaw()
     @AppStorage("appearance_pref") private var appearanceRaw = AppearancePreference.system.rawValue
     @AppStorage("web_ua_preset_v2") private var uaPresetRaw = WebUserAgentPreset.safari26.rawValue
     @AppStorage("web_compat_mode_v1") private var compatModeRaw = WebCompatMode.standard.rawValue
@@ -15,7 +23,7 @@ struct ContentView: View {
     @State private var showSplash = true
 
     private var activeMode: AppMode {
-        AppMode(rawValue: appModeRaw) ?? .webApp
+        AppMode(rawValue: appModeRaw) ?? .claudeAccount
     }
 
     private var appearancePref: AppearancePreference {
@@ -36,7 +44,23 @@ struct ContentView: View {
 
             Group {
                 switch activeMode {
-                case .webApp:
+                case .claudeAccount:
+                    NativeChatView(
+                        store: accountConversationStore,
+                        backend: .claudeAccount,
+                        onSwitchToWeb: { appModeRaw = AppMode.webBrowser.rawValue },
+                        onOpenSettings: { showingSettings = true }
+                    )
+                    .id(AppMode.claudeAccount)
+                case .nativeAPI:
+                    NativeChatView(
+                        store: apiConversationStore,
+                        backend: .nativeAPI,
+                        onSwitchToWeb: { appModeRaw = AppMode.claudeAccount.rawValue },
+                        onOpenSettings: { showingSettings = true }
+                    )
+                    .id(AppMode.nativeAPI)
+                case .webBrowser:
                     ClaudeWebModeView(
                         controller: webController,
                         userAgentPreset: uaPreset,
@@ -45,18 +69,12 @@ struct ContentView: View {
                         selectedCompatModeRaw: $compatModeRaw,
                         showFloatingPill: showFloatingPill,
                         onOpenSettings: { showingSettings = true },
-                        onSwitchToNative: { appModeRaw = AppMode.nativeAPI.rawValue }
-                    )
-                case .nativeAPI:
-                    NativeChatView(
-                        store: conversationStore,
-                        onSwitchToWeb: { appModeRaw = AppMode.webApp.rawValue },
-                        onOpenSettings: { showingSettings = true }
+                        onSwitchToNative: { appModeRaw = AppMode.claudeAccount.rawValue }
                     )
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .claudeDeviceDidShake)) { _ in
-                if !showFloatingPill && activeMode == .webApp {
+                if !showFloatingPill && activeMode == .webBrowser {
                     showingSettings = true
                 }
             }
@@ -87,11 +105,15 @@ struct ContentView: View {
         }
         .preferredColorScheme(appearancePref.colorScheme)
         .sheet(isPresented: $showingSettings) {
-            SettingsView(webController: webController)
-                .preferredColorScheme(appearancePref.colorScheme)
+            SettingsView(
+                webController: webController,
+                accountConversationStore: accountConversationStore
+            )
+            .preferredColorScheme(appearancePref.colorScheme)
         }
         .task {
             await modelCatalog.refreshIfNeeded()
+            await accountStore.refreshIfSignedIn()
         }
         .onAppear {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {

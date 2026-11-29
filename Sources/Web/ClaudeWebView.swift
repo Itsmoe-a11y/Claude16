@@ -50,6 +50,12 @@ final class ClaudeWebController: NSObject, ObservableObject {
     private var urlObs: NSKeyValueObservation?
 
     static let homeURL = URL(string: "https://claude.ai")!
+    var initialURL: URL
+
+    init(initialURL: URL = ClaudeWebController.homeURL) {
+        self.initialURL = initialURL
+        super.init()
+    }
     private static let cacheFlushVersionKey = "claude16_web_cache_flushed_v110"
 
     // Flat DFA-safe WebKit WKContentRuleList rules (no optional group quantifiers that can fail URLFilterParser).
@@ -199,7 +205,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
             }
             _ = await ensureContentRuleListInstalled(on: webView.configuration.userContentController)
             webView.customUserAgent = preset.userAgentString
-            var req = URLRequest(url: Self.homeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
+            var req = URLRequest(url: initialURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
             req.setValue(preset.userAgentString, forHTTPHeaderField: "User-Agent")
             webView.load(req)
         }
@@ -270,7 +276,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
             if let wv = mainWebView {
                 moduleLoader.resetForNewNavigation(webView: wv)
                 if wv.url == nil {
-                    var req = URLRequest(url: Self.homeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
+                    var req = URLRequest(url: initialURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
                     req.setValue(currentPreset.userAgentString, forHTTPHeaderField: "User-Agent")
                     wv.load(req)
                 } else {
@@ -294,7 +300,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
             }
             if let wv = mainWebView {
                 moduleLoader.resetForNewNavigation(webView: wv)
-                var req = URLRequest(url: Self.homeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
+                var req = URLRequest(url: initialURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
                 req.setValue(currentPreset.userAgentString, forHTTPHeaderField: "User-Agent")
                 wv.load(req)
             }
@@ -324,7 +330,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
                 _ = await ensureContentRuleListInstalled(on: wv.configuration.userContentController)
                 await clearHTTPAndServiceWorkerCaches()
                 moduleLoader.resetForNewNavigation(webView: wv)
-                var req = URLRequest(url: Self.homeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
+                var req = URLRequest(url: initialURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
                 req.setValue(preset.userAgentString, forHTTPHeaderField: "User-Agent")
                 wv.load(req)
             }
@@ -343,7 +349,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
             Task { @MainActor in
                 _ = await ensureContentRuleListInstalled(on: wv.configuration.userContentController)
                 moduleLoader.resetForNewNavigation(webView: wv)
-                var req = URLRequest(url: Self.homeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
+                var req = URLRequest(url: initialURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
                 req.setValue(currentPreset.userAgentString, forHTTPHeaderField: "User-Agent")
                 wv.load(req)
             }
@@ -2659,7 +2665,7 @@ struct ClaudeWebModeView: View {
                         Button {
                             onSwitchToNative()
                         } label: {
-                            Text("Use Native API")
+                            Text("Back to Native App")
                                 .font(ClaudeFonts.sans(15, weight: .medium))
                                 .foregroundColor(ClaudeColors.textPrimary)
                                 .padding(.horizontal, 18)

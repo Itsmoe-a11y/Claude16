@@ -2,23 +2,68 @@ import Foundation
 import SwiftUI
 
 enum AppMode: String, CaseIterable, Identifiable, Codable {
-    case webApp = "web"
+    case claudeAccount = "account"
     case nativeAPI = "api"
+    case webBrowser = "web_browser"
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
-        case .webApp: return "Claude.ai Account"
-        case .nativeAPI: return "Native API"
+        case .claudeAccount: return "Claude.ai"
+        case .nativeAPI: return "API Key"
+        case .webBrowser: return "Web"
         }
     }
 
     var subtitle: String {
         switch self {
-        case .webApp: return "Uses your claude.ai Free, Pro, or Max login"
-        case .nativeAPI: return "Pure SwiftUI client using an Anthropic API key"
+        case .claudeAccount: return "Native SwiftUI client using your claude.ai Free, Pro, or Max account"
+        case .nativeAPI: return "Direct Anthropic Messages API using an Anthropic API key"
+        case .webBrowser: return "Legacy WebKit browser view of claude.ai"
         }
+    }
+
+    /// Resolves the initial `app_mode_v2` default while migrating legacy preferences cleanly.
+    static func resolveInitialModeRaw() -> String {
+        let defaults = UserDefaults.standard
+        if let v2 = defaults.string(forKey: "app_mode_v2"),
+           AppMode(rawValue: v2) != nil {
+            return v2
+        }
+        let legacy = defaults.string(forKey: "app_mode")
+        let hasAPIKey = !KeychainStore.loadAPIKey().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let initial: AppMode = (legacy == "api" && hasAPIKey) ? .nativeAPI : .claudeAccount
+        defaults.set(initial.rawValue, forKey: "app_mode_v2")
+        return initial.rawValue
+    }
+}
+
+struct ClaudeOrganization: Identifiable, Codable, Equatable {
+    var id: String { uuid }
+    let uuid: String
+    let name: String
+    let capabilities: [String]
+    let rateLimitTier: String?
+    let billingType: String?
+
+    var planBadge: String {
+        let caps = Set(capabilities.map { $0.lowercased() })
+        let tier = (rateLimitTier ?? "").lowercased()
+        let billing = (billingType ?? "").lowercased()
+        if tier.contains("max") || caps.contains("max") || tier.contains("5x") || tier.contains("20x") {
+            return "Max"
+        }
+        if caps.contains("claude_pro") || tier.contains("pro") || billing.contains("stripe_pro") {
+            return "Pro"
+        }
+        if caps.contains("team") || billing.contains("team") {
+            return "Team"
+        }
+        if caps.contains("enterprise") || billing.contains("enterprise") {
+            return "Enterprise"
+        }
+        return "Free"
     }
 }
 
@@ -105,6 +150,47 @@ struct ClaudeModelOption: Identifiable, Hashable, Codable {
     let tagline: String
     let supportsThinking: Bool
 
+    static let accountAutoModelId = "auto"
+
+    static let accountPresets: [ClaudeModelOption] = [
+        ClaudeModelOption(
+            id: accountAutoModelId,
+            displayName: "Claude (Account Default)",
+            tagline: "Uses the default model enabled for your claude.ai plan",
+            supportsThinking: true
+        ),
+        ClaudeModelOption(
+            id: "claude-sonnet-4-6",
+            displayName: "Sonnet 4.6",
+            tagline: "Balanced everyday speed and intelligence on claude.ai",
+            supportsThinking: true
+        ),
+        ClaudeModelOption(
+            id: "claude-opus-4-6",
+            displayName: "Opus 4.6",
+            tagline: "Deep reasoning and complex tasks (Pro / Max)",
+            supportsThinking: true
+        ),
+        ClaudeModelOption(
+            id: "claude-haiku-4-5-20251001",
+            displayName: "Haiku 4.5",
+            tagline: "Fastest lightweight responses on claude.ai",
+            supportsThinking: true
+        ),
+        ClaudeModelOption(
+            id: "claude-opus-5-5",
+            displayName: "Opus 5.5",
+            tagline: "Next-gen flagship model where enabled",
+            supportsThinking: true
+        ),
+        ClaudeModelOption(
+            id: "claude-fable-5-1",
+            displayName: "Fable 5.1",
+            tagline: "Long-horizon reasoning model where enabled",
+            supportsThinking: true
+        )
+    ]
+
     static let presets: [ClaudeModelOption] = [
         ClaudeModelOption(
             id: "claude-sonnet-5-5",
@@ -165,6 +251,9 @@ struct ClaudeModelOption: Identifiable, Hashable, Codable {
     }
 
     static func displayName(for id: String) -> String {
+        if let match = accountPresets.first(where: { $0.id == id }) {
+            return match.displayName
+        }
         if let match = presets.first(where: { $0.id == id }) {
             return match.displayName
         }
@@ -177,6 +266,7 @@ final class ModelCatalogStore: ObservableObject {
     static let shared = ModelCatalogStore()
 
     @Published private(set) var models: [ClaudeModelOption]
+    @Published private(set) var accountModels: [ClaudeModelOption] = ClaudeModelOption.accountPresets
     @Published private(set) var isRefreshing = false
     @Published private(set) var lastSyncedAt: Date?
     @Published private(set) var syncStatusMessage: String?
@@ -208,7 +298,17 @@ final class ModelCatalogStore: ObservableObject {
     }
 
     func displayName(for id: String) -> String {
-        models.first(where: { $0.id == id })?.displayName ?? ClaudeModelOption.displayName(for: id)
+        accountModels.first(where: { $0.id == id })?.displayName
+            ?? models.first(where: { $0.id == id })?.displayName
+            ?? ClaudeModelOption.displayName(for: id)
+    }
+
+    func updateAccountModels(_ discovered: [ClaudeModelOption]) {
+        guard !discovered.isEmpty else {
+            accountModels = ClaudeModelOption.accountPresets
+            return
+        }
+        accountModels = Self.merge(live: [ClaudeModelOption.accountPresets[0]] + discovered, fallbacks: ClaudeModelOption.accountPresets)
     }
 
     func refreshIfNeeded(force: Bool = false) async {
@@ -295,8 +395,10 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var text: String
     var thinkingText: String
     var attachments: [ChatAttachment]
+    var attachmentSummaries: [String]
     let createdAt: Date
     var isError: Bool
+    var remoteUUID: String?
 
     init(
         id: UUID = UUID(),
@@ -304,16 +406,37 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         text: String,
         thinkingText: String = "",
         attachments: [ChatAttachment] = [],
+        attachmentSummaries: [String] = [],
         createdAt: Date = Date(),
-        isError: Bool = false
+        isError: Bool = false,
+        remoteUUID: String? = nil
     ) {
         self.id = id
         self.role = role
         self.text = text
         self.thinkingText = thinkingText
         self.attachments = attachments
+        self.attachmentSummaries = attachmentSummaries
         self.createdAt = createdAt
         self.isError = isError
+        self.remoteUUID = remoteUUID
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, role, text, thinkingText, attachments, attachmentSummaries, createdAt, isError, remoteUUID
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        role = try c.decode(ChatRole.self, forKey: .role)
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        thinkingText = try c.decodeIfPresent(String.self, forKey: .thinkingText) ?? ""
+        attachments = try c.decodeIfPresent([ChatAttachment].self, forKey: .attachments) ?? []
+        attachmentSummaries = try c.decodeIfPresent([String].self, forKey: .attachmentSummaries) ?? []
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        isError = try c.decodeIfPresent(Bool.self, forKey: .isError) ?? false
+        remoteUUID = try c.decodeIfPresent(String.self, forKey: .remoteUUID)
     }
 }
 
@@ -325,6 +448,10 @@ struct Conversation: Identifiable, Codable, Equatable {
     var isPinned: Bool
     let createdAt: Date
     var updatedAt: Date
+    var remoteUUID: String?
+    var parentMessageUUID: String?
+    var isCloudSynced: Bool
+    var needsHistoryFetch: Bool
 
     init(
         id: UUID = UUID(),
@@ -333,7 +460,11 @@ struct Conversation: Identifiable, Codable, Equatable {
         modelId: String = ClaudeModelOption.presets[0].id,
         isPinned: Bool = false,
         createdAt: Date = Date(),
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        remoteUUID: String? = nil,
+        parentMessageUUID: String? = nil,
+        isCloudSynced: Bool = false,
+        needsHistoryFetch: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -342,5 +473,29 @@ struct Conversation: Identifiable, Codable, Equatable {
         self.isPinned = isPinned
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.remoteUUID = remoteUUID
+        self.parentMessageUUID = parentMessageUUID
+        self.isCloudSynced = isCloudSynced
+        self.needsHistoryFetch = needsHistoryFetch
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, messages, modelId, isPinned, createdAt, updatedAt
+        case remoteUUID, parentMessageUUID, isCloudSynced, needsHistoryFetch
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "New chat"
+        messages = try c.decodeIfPresent([ChatMessage].self, forKey: .messages) ?? []
+        modelId = try c.decodeIfPresent(String.self, forKey: .modelId) ?? ClaudeModelOption.presets[0].id
+        isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        remoteUUID = try c.decodeIfPresent(String.self, forKey: .remoteUUID)
+        parentMessageUUID = try c.decodeIfPresent(String.self, forKey: .parentMessageUUID)
+        isCloudSynced = try c.decodeIfPresent(Bool.self, forKey: .isCloudSynced) ?? false
+        needsHistoryFetch = try c.decodeIfPresent(Bool.self, forKey: .needsHistoryFetch) ?? false
     }
 }

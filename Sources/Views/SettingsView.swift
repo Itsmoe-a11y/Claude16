@@ -3,23 +3,27 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var modelCatalog = ModelCatalogStore.shared
+    @ObservedObject private var accountStore = ClaudeAccountStore.shared
 
-    @AppStorage("app_mode") private var appModeRaw = AppMode.webApp.rawValue
+    @AppStorage("app_mode_v2") private var appModeRaw = AppMode.resolveInitialModeRaw()
     @AppStorage("appearance_pref") private var appearanceRaw = AppearancePreference.system.rawValue
     @AppStorage("web_ua_preset_v2") private var uaPresetRaw = WebUserAgentPreset.safari26.rawValue
     @AppStorage("web_compat_mode_v1") private var compatModeRaw = WebCompatMode.standard.rawValue
     @AppStorage("show_web_floating_pill") private var showFloatingPill = true
     @AppStorage("selected_model_id") private var selectedModelId = ClaudeModelOption.presets[0].id
+    @AppStorage("selected_account_model_id") private var selectedAccountModelId = ClaudeModelOption.accountAutoModelId
     @AppStorage("system_prompt") private var systemPrompt = ""
     @AppStorage("enable_thinking") private var enableThinking = false
     @AppStorage("enable_haptics") private var enableHaptics = true
     @AppStorage("enable_sounds") private var enableSounds = true
 
     @ObservedObject var webController: ClaudeWebController
+    @ObservedObject var accountConversationStore: ConversationStore
     @State private var apiKeyInput: String = KeychainStore.loadAPIKey()
     @State private var revealKey = false
     @State private var customModelInput: String = ""
     @State private var clearedWebNotice = false
+    @State private var showAccountAuthSheet = false
 
     var body: some View {
         NavigationStack {
@@ -54,6 +58,86 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    if accountStore.isSignedIn {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(accountStore.accountEmail.isEmpty ? "Connected to claude.ai" : accountStore.accountEmail)
+                                    .font(ClaudeFonts.sans(14.5, weight: .medium))
+                                Text(accountStore.activeOrganization?.name ?? "Personal Workspace")
+                                    .font(ClaudeFonts.sans(12))
+                                    .foregroundColor(ClaudeColors.textSecondary)
+                            }
+                            Spacer()
+                            Text(accountStore.activePlanLabel)
+                                .font(ClaudeFonts.sans(12, weight: .semibold))
+                                .foregroundColor(ClaudeColors.accent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(ClaudeColors.accent.opacity(0.14))
+                                .clipShape(Capsule())
+                        }
+
+                        if accountStore.organizations.count > 1 {
+                            Picker("Workspace", selection: Binding(
+                                get: { accountStore.activeOrgUUID },
+                                set: { newOrg in
+                                    accountStore.selectOrganization(newOrg)
+                                    Task { await accountConversationStore.syncFromCloud(orgUUID: newOrg) }
+                                }
+                            )) {
+                                ForEach(accountStore.organizations) { org in
+                                    Text("\(org.name) (\(org.planBadge))").tag(org.uuid)
+                                }
+                            }
+                        }
+
+                        Picker("Claude.ai Model", selection: $selectedAccountModelId) {
+                            ForEach(modelCatalog.accountModels) { model in
+                                Text(model.displayName).tag(model.id)
+                            }
+                            if !modelCatalog.accountModels.contains(where: { $0.id == selectedAccountModelId }) {
+                                Text(selectedAccountModelId).tag(selectedAccountModelId)
+                            }
+                        }
+
+                        Button("Sync Cloud Chats & Account") {
+                            Task {
+                                _ = try? await accountStore.validateAndLoadAccount()
+                                if !accountStore.activeOrgUUID.isEmpty {
+                                    await accountConversationStore.syncFromCloud(orgUUID: accountStore.activeOrgUUID)
+                                }
+                            }
+                        }
+                        .foregroundColor(ClaudeColors.accent)
+
+                        Button("Reconnect / Switch Account") {
+                            showAccountAuthSheet = true
+                        }
+                        .foregroundColor(ClaudeColors.accent)
+
+                        Button("Sign Out of Claude.ai", role: .destructive) {
+                            accountStore.signOut()
+                            accountConversationStore.clearAll()
+                        }
+                    } else {
+                        Button("Sign in to Claude.ai Account") {
+                            showAccountAuthSheet = true
+                        }
+                        .foregroundColor(ClaudeColors.accent)
+                    }
+
+                    if let err = accountStore.lastErrorMessage, !err.isEmpty {
+                        Text(err)
+                            .font(ClaudeFonts.sans(12))
+                            .foregroundColor(.red)
+                    }
+                } header: {
+                    Text("Claude.ai Account (Native Client)")
+                } footer: {
+                    Text("Uses claude.ai directly over HTTPS with native SwiftUI views—just like the official iOS app—without keeping a background WebView running.")
+                }
+
+                Section {
                     Picker("Browser Profile", selection: $uaPresetRaw) {
                         ForEach(WebUserAgentPreset.allCases) { preset in
                             Text(preset.label).tag(preset.rawValue)
@@ -78,16 +162,16 @@ struct SettingsView: View {
                         }
                     }
 
-                    Button("Clear Cookies & Web Cache", role: .destructive) {
+                    Button("Clear WebKit Cookies & Cache", role: .destructive) {
                         Task {
                             await webController.clearWebsiteData()
                             clearedWebNotice = true
                         }
                     }
                 } header: {
-                    Text("Claude.ai Account Mode")
+                    Text("Web Fallback Browser (Advanced)")
                 } footer: {
-                    Text("Uses modern Safari 26 compatibility profile with iOS 16 WebKit polyfills. If a sign-in flow prefers desktop mode, switch Browser Profile above. Shake your phone anytime to open Settings if the floating button is hidden.")
+                    Text("Optional WebKit browser mode with iOS 16 compatibility polyfills. Shake your phone anytime to open Settings if the floating button is hidden.")
                 }
 
                 Section {
@@ -203,6 +287,14 @@ struct SettingsView: View {
             }
             .task {
                 await modelCatalog.refreshIfNeeded()
+                await accountStore.refreshIfSignedIn()
+            }
+            .sheet(isPresented: $showAccountAuthSheet) {
+                ClaudeAccountAuthView {
+                    if !accountStore.activeOrgUUID.isEmpty {
+                        await accountConversationStore.syncFromCloud(orgUUID: accountStore.activeOrgUUID)
+                    }
+                }
             }
             .alert("Web Data Cleared", isPresented: $clearedWebNotice) {
                 Button("OK", role: .cancel) {}

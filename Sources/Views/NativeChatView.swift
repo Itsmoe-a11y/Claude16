@@ -6,7 +6,11 @@ import UIKit
 struct NativeChatView: View {
     @ObservedObject var store: ConversationStore
     @ObservedObject private var modelCatalog = ModelCatalogStore.shared
-    @AppStorage("selected_model_id") private var selectedModelId = ClaudeModelOption.presets[0].id
+    @ObservedObject private var accountStore = ClaudeAccountStore.shared
+
+    let backend: AppMode
+    @AppStorage("selected_model_id") private var selectedAPIModelId = ClaudeModelOption.presets[0].id
+    @AppStorage("selected_account_model_id") private var selectedAccountModelId = ClaudeModelOption.accountAutoModelId
     @AppStorage("system_prompt") private var systemPrompt = ""
     @AppStorage("enable_thinking") private var enableThinking = false
     @AppStorage("enable_haptics") private var enableHaptics = true
@@ -15,6 +19,7 @@ struct NativeChatView: View {
     let onOpenSettings: () -> Void
 
     @State private var drawerOpen = false
+    @State private var showAccountAuthSheet = false
     @State private var draftText = ""
     @State private var pendingAttachments: [ChatAttachment] = []
     @State private var showPhotoPicker = false
@@ -24,6 +29,22 @@ struct NativeChatView: View {
     @State private var streamTask: Task<Void, Never>?
     @State private var streamingMessageID: UUID?
     @FocusState private var composerFocused: Bool
+
+    private var selectedModelId: String {
+        backend == .claudeAccount ? selectedAccountModelId : selectedAPIModelId
+    }
+
+    private func setSelectedModelId(_ id: String) {
+        if backend == .claudeAccount {
+            selectedAccountModelId = id
+        } else {
+            selectedAPIModelId = id
+        }
+    }
+
+    private var availableModels: [ClaudeModelOption] {
+        backend == .claudeAccount ? modelCatalog.accountModels : modelCatalog.models
+    }
 
     private var activeConversation: Conversation {
         store.activeConversation ?? Conversation(modelId: selectedModelId)
@@ -69,12 +90,27 @@ struct NativeChatView: View {
             if drawerOpen {
                 SidebarDrawerView(
                     store: store,
+                    backend: backend,
                     currentModelId: selectedModelId,
                     onSelectConversation: { conv in
                         store.select(conv)
+                        if backend == .claudeAccount {
+                            Task {
+                                await store.ensureCloudHistoryLoaded(
+                                    for: conv.id,
+                                    orgUUID: accountStore.activeOrgUUID
+                                )
+                            }
+                        }
                     },
                     onNewChat: {
                         store.createNewChat(modelId: selectedModelId)
+                    },
+                    onRefreshCloud: {
+                        Task { await syncAccountWorkspace(force: true) }
+                    },
+                    onOpenAuth: {
+                        showAccountAuthSheet = true
                     },
                     onSwitchToWeb: onSwitchToWeb,
                     onOpenSettings: {
@@ -144,8 +180,30 @@ struct NativeChatView: View {
         ) { result in
             handleImportedFiles(result)
         }
+        .sheet(isPresented: $showAccountAuthSheet) {
+            ClaudeAccountAuthView {
+                await syncAccountWorkspace(force: true)
+            }
+        }
         .task {
-            await modelCatalog.refreshIfNeeded()
+            if backend == .claudeAccount {
+                await syncAccountWorkspace()
+            } else {
+                await modelCatalog.refreshIfNeeded()
+            }
+        }
+    }
+
+    private func syncAccountWorkspace(force: Bool = false) async {
+        guard backend == .claudeAccount, accountStore.isSignedIn else { return }
+        if force || accountStore.organizations.isEmpty {
+            _ = try? await accountStore.validateAndLoadAccount()
+        }
+        let orgUUID = accountStore.activeOrgUUID
+        guard !orgUUID.isEmpty else { return }
+        await store.syncFromCloud(orgUUID: orgUUID)
+        if let active = store.activeConversation {
+            await store.ensureCloudHistoryLoaded(for: active.id, orgUUID: orgUUID, force: force)
         }
     }
 
@@ -167,9 +225,9 @@ struct NativeChatView: View {
             Spacer()
 
             Menu {
-                ForEach(modelCatalog.models) { option in
+                ForEach(availableModels) { option in
                     Button {
-                        selectedModelId = option.id
+                        setSelectedModelId(option.id)
                     } label: {
                         HStack {
                             Text(option.displayName)
@@ -179,29 +237,83 @@ struct NativeChatView: View {
                         }
                     }
                 }
-                if !KeychainStore.loadAPIKey().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Button {
-                        Task { await modelCatalog.refreshIfNeeded(force: true) }
-                    } label: {
-                        Label("Refresh Live Models", image: "anthropicon_arrowClockwise")
+                if backend == .claudeAccount {
+                    Divider()
+                    if accountStore.isSignedIn {
+                        Button {
+                            Task { await syncAccountWorkspace(force: true) }
+                        } label: {
+                            Label("Sync Cloud Chats", image: "anthropicon_arrowClockwise")
+                        }
+                        if accountStore.organizations.count > 1 {
+                            Menu("Organization (\(accountStore.activePlanLabel))") {
+                                ForEach(accountStore.organizations) { org in
+                                    Button {
+                                        accountStore.selectOrganization(org.uuid)
+                                        Task { await store.syncFromCloud(orgUUID: org.uuid) }
+                                    } label: {
+                                        HStack {
+                                            Text("\(org.name) (\(org.planBadge))")
+                                            if org.uuid == accountStore.activeOrgUUID {
+                                                Image("anthropicon_check")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Button {
+                            showAccountAuthSheet = true
+                        } label: {
+                            Label("Sign in to Claude.ai", image: "anthropicon_globe")
+                        }
                     }
-                }
-                Divider()
-                Button {
-                    onSwitchToWeb()
-                } label: {
-                    Label("Switch to Claude.ai Account", image: "anthropicon_globe")
-                }
-                Button {
-                    onOpenSettings()
-                } label: {
-                    Label("Settings & API Key", image: "anthropicon_settings")
+                    Button {
+                        onOpenSettings()
+                    } label: {
+                        Label("Settings & Account", image: "anthropicon_settings")
+                    }
+                    Button {
+                        onSwitchToWeb()
+                    } label: {
+                        Label("Open Web Browser Fallback", image: "anthropicon_globe")
+                    }
+                } else {
+                    if !KeychainStore.loadAPIKey().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            Task { await modelCatalog.refreshIfNeeded(force: true) }
+                        } label: {
+                            Label("Refresh Live Models", image: "anthropicon_arrowClockwise")
+                        }
+                    }
+                    Divider()
+                    Button {
+                        onSwitchToWeb()
+                    } label: {
+                        Label("Switch to Claude.ai Account", image: "anthropicon_globe")
+                    }
+                    Button {
+                        onOpenSettings()
+                    } label: {
+                        Label("Settings & API Key", image: "anthropicon_settings")
+                    }
                 }
             } label: {
                 HStack(spacing: 5) {
                     Text(modelCatalog.displayName(for: selectedModelId))
                         .font(ClaudeFonts.sans(15, weight: .medium))
                         .foregroundColor(ClaudeColors.textPrimary)
+                        .lineLimit(1)
+                    if backend == .claudeAccount && accountStore.isSignedIn {
+                        Text(accountStore.activePlanLabel)
+                            .font(ClaudeFonts.sans(11, weight: .semibold))
+                            .foregroundColor(ClaudeColors.accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(ClaudeColors.accent.opacity(0.14))
+                            .clipShape(Capsule())
+                    }
                     Image(systemName: "chevron.down")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(ClaudeColors.textSecondary)
@@ -235,68 +347,114 @@ struct NativeChatView: View {
             VStack(spacing: 20) {
                 Spacer(minLength: 48)
 
-                ClaudeStarburstShape()
-                    .fill(ClaudeColors.accent)
-                    .frame(width: 46, height: 46)
-
-                VStack(spacing: 8) {
-                    Text(greetingText)
-                        .font(ClaudeFonts.serif(30, weight: .regular))
-                        .foregroundColor(ClaudeColors.textPrimary)
-
-                    Text("How can I help you today?")
-                        .font(ClaudeFonts.sans(15))
+                if backend == .claudeAccount && (store.isLoadingThread || activeConversation.needsHistoryFetch) {
+                    ProgressView("Loading conversation...")
+                        .font(ClaudeFonts.sans(14))
                         .foregroundColor(ClaudeColors.textSecondary)
-                }
+                        .padding(.top, 40)
+                } else {
+                    ClaudeStarburstShape()
+                        .fill(ClaudeColors.accent)
+                        .frame(width: 46, height: 46)
 
-                if KeychainStore.loadAPIKey().isEmpty {
-                    VStack(spacing: 10) {
-                        Text("Native API mode requires an Anthropic API key, or use your Claude Pro / Free account in Claude.ai mode.")
-                            .font(ClaudeFonts.sans(13.5))
+                    VStack(spacing: 8) {
+                        Text(greetingText)
+                            .font(ClaudeFonts.serif(30, weight: .regular))
+                            .foregroundColor(ClaudeColors.textPrimary)
+
+                        Text("How can I help you today?")
+                            .font(ClaudeFonts.sans(15))
                             .foregroundColor(ClaudeColors.textSecondary)
-                            .multilineTextAlignment(.center)
+                    }
 
-                        HStack(spacing: 10) {
-                            Button {
-                                onSwitchToWeb()
-                            } label: {
-                                Text("Open Claude.ai")
-                                    .font(ClaudeFonts.sans(13.5, weight: .medium))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
-                                    .background(ClaudeColors.accent)
-                                    .clipShape(Capsule())
-                            }
+                    if backend == .claudeAccount && !accountStore.isSignedIn {
+                        VStack(spacing: 10) {
+                            Text("Sign in with your claude.ai account to chat natively with synced history, or add an API key in Settings.")
+                                .font(ClaudeFonts.sans(13.5))
+                                .foregroundColor(ClaudeColors.textSecondary)
+                                .multilineTextAlignment(.center)
 
-                            Button {
-                                onOpenSettings()
-                            } label: {
-                                Text("Add API Key")
-                                    .font(ClaudeFonts.sans(13.5, weight: .medium))
-                                    .foregroundColor(ClaudeColors.textPrimary)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
-                                    .background(ClaudeColors.surface)
-                                    .overlay(Capsule().stroke(ClaudeColors.border, lineWidth: 1))
-                                    .clipShape(Capsule())
+                            HStack(spacing: 10) {
+                                Button {
+                                    showAccountAuthSheet = true
+                                } label: {
+                                    Text("Sign in to Claude.ai")
+                                        .font(ClaudeFonts.sans(13.5, weight: .semibold))
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 9)
+                                        .background(ClaudeColors.accent)
+                                        .clipShape(Capsule())
+                                }
+
+                                Button {
+                                    onOpenSettings()
+                                } label: {
+                                    Text("Settings / API Key")
+                                        .font(ClaudeFonts.sans(13.5, weight: .medium))
+                                        .foregroundColor(ClaudeColors.textPrimary)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 9)
+                                        .background(ClaudeColors.surface)
+                                        .overlay(Capsule().stroke(ClaudeColors.border, lineWidth: 1))
+                                        .clipShape(Capsule())
+                                }
                             }
                         }
-                    }
-                    .padding(14)
-                    .background(ClaudeColors.card)
-                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(ClaudeColors.border, lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
-                    .padding(.horizontal, 20)
-                }
+                        .padding(14)
+                        .background(ClaudeColors.card)
+                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(ClaudeColors.border, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .padding(.horizontal, 20)
+                    } else if backend == .nativeAPI && KeychainStore.loadAPIKey().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        VStack(spacing: 10) {
+                            Text("API Key mode requires an Anthropic console key, or use your Claude Pro / Free account in Claude.ai mode.")
+                                .font(ClaudeFonts.sans(13.5))
+                                .foregroundColor(ClaudeColors.textSecondary)
+                                .multilineTextAlignment(.center)
 
-                VStack(spacing: 10) {
-                    starterChip("Summarize a complex topic clearly", icon: "anthropicon_large_projects")
-                    starterChip("Debug or refactor a Swift snippet", icon: "anthropicon_large_code")
-                    starterChip("Draft a thoughtful reply or email", icon: "anthropicon_large_create")
+                            HStack(spacing: 10) {
+                                Button {
+                                    onSwitchToWeb()
+                                } label: {
+                                    Text("Claude.ai Account")
+                                        .font(ClaudeFonts.sans(13.5, weight: .medium))
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 8)
+                                        .background(ClaudeColors.accent)
+                                        .clipShape(Capsule())
+                                }
+
+                                Button {
+                                    onOpenSettings()
+                                } label: {
+                                    Text("Add API Key")
+                                        .font(ClaudeFonts.sans(13.5, weight: .medium))
+                                        .foregroundColor(ClaudeColors.textPrimary)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 8)
+                                        .background(ClaudeColors.surface)
+                                        .overlay(Capsule().stroke(ClaudeColors.border, lineWidth: 1))
+                                        .clipShape(Capsule())
+                                }
+                            }
+                        }
+                        .padding(14)
+                        .background(ClaudeColors.card)
+                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(ClaudeColors.border, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .padding(.horizontal, 20)
+                    }
+
+                    VStack(spacing: 10) {
+                        starterChip("Summarize a complex topic clearly", icon: "anthropicon_large_projects")
+                        starterChip("Debug or refactor a Swift snippet", icon: "anthropicon_large_code")
+                        starterChip("Draft a thoughtful reply or email", icon: "anthropicon_large_create")
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.top, 8)
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 8)
             }
             .frame(maxWidth: .infinity)
             .padding(.bottom, 24)
@@ -365,6 +523,9 @@ struct NativeChatView: View {
                 if !msg.attachments.isEmpty {
                     attachmentThumbnails(msg.attachments)
                 }
+                if !msg.attachmentSummaries.isEmpty {
+                    attachmentSummaryChips(msg.attachmentSummaries)
+                }
 
                 if !msg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text(msg.text)
@@ -388,12 +549,25 @@ struct NativeChatView: View {
 
                 VStack(alignment: .leading, spacing: 8) {
                     if msg.isError {
-                        Text(msg.text)
-                            .font(ClaudeFonts.sans(14.5))
-                            .foregroundColor(.red)
-                            .padding(12)
-                            .background(Color.red.opacity(0.08))
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(msg.text)
+                                .font(ClaudeFonts.sans(14.5))
+                                .foregroundColor(.red)
+                            if backend == .claudeAccount {
+                                Button("Sign in / Refresh Session") {
+                                    showAccountAuthSheet = true
+                                }
+                                .font(ClaudeFonts.sans(13, weight: .semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(ClaudeColors.accent)
+                                .clipShape(Capsule())
+                            }
+                        }
+                        .padding(12)
+                        .background(Color.red.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
                     } else {
                         MarkdownMessageView(
                             text: msg.text,
@@ -451,24 +625,38 @@ struct NativeChatView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 10))
                             .overlay(RoundedRectangle(cornerRadius: 10).stroke(ClaudeColors.border, lineWidth: 1))
                     } else {
-                        HStack(spacing: 6) {
-                            Image(FileTypeIconMapper.iconAsset(forFilename: att.filename))
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .frame(width: 15, height: 15)
-                            Text(att.filename)
-                                .font(ClaudeFonts.sans(12))
-                                .foregroundColor(ClaudeColors.textPrimary)
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(ClaudeColors.surface)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        attachmentNameChip(att.filename)
                     }
                 }
             }
         }
+    }
+
+    private func attachmentSummaryChips(_ names: [String]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(names, id: \.self) { name in
+                    attachmentNameChip(name)
+                }
+            }
+        }
+    }
+
+    private func attachmentNameChip(_ filename: String) -> some View {
+        HStack(spacing: 6) {
+            Image(FileTypeIconMapper.iconAsset(forFilename: filename))
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 15, height: 15)
+            Text(filename)
+                .font(ClaudeFonts.sans(12))
+                .foregroundColor(ClaudeColors.textPrimary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(ClaudeColors.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
     // MARK: - Composer Bar
@@ -618,6 +806,11 @@ struct NativeChatView: View {
         let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !pendingAttachments.isEmpty else { return }
 
+        if backend == .claudeAccount && !accountStore.isSignedIn {
+            showAccountAuthSheet = true
+            return
+        }
+
         let conv = activeConversation
         if store.activeConversationID == nil {
             store.update(conv)
@@ -638,8 +831,11 @@ struct NativeChatView: View {
         var conv = activeConversation
         if conv.messages.last?.role == .assistant {
             conv.messages.removeLast()
-            store.update(conv)
         }
+        // Rewind parent message pointer to before the last user turn so Claude.ai retries cleanly
+        let beforeLastUser = conv.messages.dropLast().last?.remoteUUID
+        conv.parentMessageUUID = beforeLastUser
+        store.update(conv)
         startAssistantResponse(for: conv.id)
     }
 
@@ -659,35 +855,52 @@ struct NativeChatView: View {
         streamingMessageID = assistantMsg.id
         isStreaming = true
 
-        let history = store.conversations.first(where: { $0.id == conversationID })?.messages.dropLast() ?? []
-        let apiKey = KeychainStore.loadAPIKey()
-        let sys = systemPrompt
+        let snapshotConv = store.conversations.first(where: { $0.id == conversationID })
+        let history = Array(snapshotConv?.messages.dropLast() ?? [])
 
         streamTask = Task {
             var accumText = ""
             var accumThinking = ""
+            let applyDelta: @MainActor (StreamDelta) -> Void = { delta in
+                switch delta {
+                case .text(let chunk):
+                    accumText += chunk
+                case .thinking(let chunk):
+                    accumThinking += chunk
+                }
+                store.updateMessage(
+                    id: assistantMsg.id,
+                    in: conversationID,
+                    text: accumText,
+                    thinkingText: accumThinking,
+                    persist: false
+                )
+            }
             do {
-                try await AnthropicAPIService.shared.streamMessage(
-                    apiKey: apiKey,
-                    model: model,
-                    systemPrompt: sys,
-                    messages: Array(history),
-                    enableThinking: thinking
-                ) { delta in
-                    switch delta {
-                    case .text(let chunk):
-                        accumText += chunk
-                    case .thinking(let chunk):
-                        accumThinking += chunk
-                    }
-                    store.updateMessage(
-                        id: assistantMsg.id,
-                        in: conversationID,
-                        text: accumText,
-                        thinkingText: accumThinking,
-                        persist: false
+                switch backend {
+                case .claudeAccount, .webBrowser:
+                    try await streamAccountResponse(
+                        conversationID: conversationID,
+                        snapshotConv: snapshotConv,
+                        history: history,
+                        assistantMsgID: assistantMsg.id,
+                        model: model,
+                        thinking: thinking,
+                        onDelta: applyDelta
+                    )
+                case .nativeAPI:
+                    let apiKey = KeychainStore.loadAPIKey()
+                    let sys = systemPrompt
+                    try await AnthropicAPIService.shared.streamMessage(
+                        apiKey: apiKey,
+                        model: model,
+                        systemPrompt: sys,
+                        messages: history,
+                        enableThinking: thinking,
+                        onDelta: applyDelta
                     )
                 }
+
                 store.updateMessage(
                     id: assistantMsg.id,
                     in: conversationID,
@@ -721,11 +934,88 @@ struct NativeChatView: View {
         }
     }
 
+    private func streamAccountResponse(
+        conversationID: UUID,
+        snapshotConv: Conversation?,
+        history: [ChatMessage],
+        assistantMsgID: UUID,
+        model: String,
+        thinking: Bool,
+        onDelta: @escaping @MainActor (StreamDelta) -> Void
+    ) async throws {
+        guard accountStore.isSignedIn else {
+            throw ClaudeAccountError.notSignedIn
+        }
+        if accountStore.activeOrgUUID.isEmpty {
+            try await accountStore.validateAndLoadAccount()
+        }
+        let orgUUID = accountStore.activeOrgUUID
+        guard !orgUUID.isEmpty else {
+            throw ClaudeAccountError.missingOrganization
+        }
+
+        var convUUID = snapshotConv?.remoteUUID ?? ""
+        if convUUID.isEmpty {
+            convUUID = conversationID.uuidString.lowercased()
+            try await ClaudeAccountService.shared.createConversation(
+                orgUUID: orgUUID,
+                convUUID: convUUID,
+                modelId: model
+            )
+            store.setCloudMetadata(
+                for: conversationID,
+                remoteUUID: convUUID,
+                isCloudSynced: true,
+                needsHistoryFetch: false
+            )
+        }
+
+        guard let lastHuman = history.last(where: { $0.role == .user }) else {
+            throw ClaudeAccountError.invalidResponse
+        }
+        let promptText = lastHuman.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? " "
+            : lastHuman.text
+        let parentUUID = snapshotConv?.parentMessageUUID
+
+        try await ClaudeAccountService.shared.streamCompletion(
+            orgUUID: orgUUID,
+            convUUID: convUUID,
+            prompt: promptText,
+            parentMessageUUID: parentUUID,
+            modelId: model,
+            enableThinking: thinking,
+            attachments: lastHuman.attachments,
+            onMessageIDs: { assistantRemoteUUID, humanRemoteUUID in
+                store.updateMessageRemoteUUID(id: lastHuman.id, in: conversationID, remoteUUID: humanRemoteUUID)
+                store.updateMessageRemoteUUID(id: assistantMsgID, in: conversationID, remoteUUID: assistantRemoteUUID)
+                if let assistantRemoteUUID, !assistantRemoteUUID.isEmpty {
+                    store.setCloudMetadata(
+                        for: conversationID,
+                        parentMessageUUID: assistantRemoteUUID,
+                        persist: false
+                    )
+                }
+            },
+            onDelta: onDelta
+        )
+    }
+
     private func stopStreamingIfNeeded() {
+        let wasStreamingAccount = isStreaming && backend == .claudeAccount
+        let orgUUID = accountStore.activeOrgUUID
+        let remoteUUID = activeConversation.remoteUUID
+
         streamTask?.cancel()
         streamTask = nil
         isStreaming = false
         streamingMessageID = nil
+
+        if wasStreamingAccount, !orgUUID.isEmpty, let remoteUUID, !remoteUUID.isEmpty {
+            Task {
+                await ClaudeAccountService.shared.stopResponse(orgUUID: orgUUID, convUUID: remoteUUID)
+            }
+        }
     }
 
     private func triggerHaptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {

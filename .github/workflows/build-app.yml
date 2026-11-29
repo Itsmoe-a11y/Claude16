@@ -14,10 +14,10 @@ on:
         type: boolean
         default: true
       release_tag:
-        description: 'Release Tag (defaults to v1.0.10)'
+        description: 'Release Tag (defaults to v1.1.0)'
         required: false
         type: string
-        default: 'v1.0.10'
+        default: 'v1.1.0'
 
 permissions:
   contents: write
@@ -298,17 +298,18 @@ jobs:
         if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.upload_release == 'true') }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.0.10' }}
-          name: "Claude16 ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.0.10' }}"
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.1.0' }}
+          name: "Claude16 ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.1.0' }}"
           body: |
             ## Claude for iOS 16.0+
 
-            Native iOS 16.0+ Claude client matching the official Claude design, built for **TrollStore**.
+            Native iOS 16.0+ Claude client matching the official native Claude app architecture, built for **TrollStore**.
 
             ### Features:
-            - **Claude.ai App Mode** (Default): Seamless, zero-chrome experience for your Claude Free/Pro/Max account with OAuth popup support, persistent login, and photo/file uploads.
-            - **Native API Mode**: Full native SwiftUI interface (`AnthropicSans`, `AnthropicSerif`, `JetBrainsMono`) with streaming responses, Extended Thinking support, Markdown & code blocks, attachments, and local conversation drawer using your Anthropic API key.
-            - Official warm parchment & dark charcoal palette with Claude starburst icon and splash screen.
+            - **Native Claude.ai Account Mode** (Default): Full SwiftUI client connected directly to `claude.ai/api`—synced cloud conversations, Extended Thinking, photo/file uploads, and multi-org support without `WKWebView` crashes.
+            - **3 Sign-In Options**: Native Email Code (`send_magic_link` / `verify_magic_link`), Interactive Browser cookie harvester, or Safari / `sessionKey` cookie import.
+            - **Native API Key Mode**: Direct Anthropic Messages API (`console.anthropic.com`) client with local encrypted chat storage and live model syncing.
+            - **Web Fallback Mode**: Optional WebKit browser mode with iOS 16.0 JS compatibility polyfills.
           files: |
             Claude16.ipa
             Claude16.tipa

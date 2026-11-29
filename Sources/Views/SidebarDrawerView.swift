@@ -2,9 +2,14 @@ import SwiftUI
 
 struct SidebarDrawerView: View {
     @ObservedObject var store: ConversationStore
+    @ObservedObject private var accountStore = ClaudeAccountStore.shared
+
+    let backend: AppMode
     let currentModelId: String
     let onSelectConversation: (Conversation) -> Void
     let onNewChat: () -> Void
+    let onRefreshCloud: () -> Void
+    let onOpenAuth: () -> Void
     let onSwitchToWeb: () -> Void
     let onOpenSettings: () -> Void
     let onClose: () -> Void
@@ -97,7 +102,7 @@ struct SidebarDrawerView: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 10)
 
-            // Search box
+            // Search box + cloud sync
             HStack(spacing: 8) {
                 ClaudeIconView(asset: "anthropicon_search", size: 13)
                     .foregroundColor(ClaudeColors.textSecondary)
@@ -113,6 +118,20 @@ struct SidebarDrawerView: View {
                             .font(.system(size: 13))
                             .foregroundColor(ClaudeColors.textSecondary)
                     }
+                } else if backend == .claudeAccount && accountStore.isSignedIn {
+                    Button {
+                        onRefreshCloud()
+                    } label: {
+                        if store.isSyncingCloud {
+                            ProgressView()
+                                .scaleEffect(0.7)
+                        } else {
+                            ClaudeIconView(asset: "anthropicon_arrowClockwise", size: 13)
+                                .foregroundColor(ClaudeColors.textSecondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.isSyncingCloud)
                 }
             }
             .padding(.horizontal, 10)
@@ -145,57 +164,129 @@ struct SidebarDrawerView: View {
 
             Divider().overlay(ClaudeColors.border)
 
-            // Bottom mode switcher + settings footer
+            // Bottom account / mode + settings footer
             VStack(spacing: 8) {
-                Button {
-                    onSwitchToWeb()
-                    onClose()
-                } label: {
-                    HStack(spacing: 10) {
-                        ClaudeIconView(asset: "anthropicon_globe", size: 16)
-                            .foregroundColor(ClaudeColors.accent)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("Claude.ai Account Mode")
-                                .font(ClaudeFonts.sans(14, weight: .medium))
-                                .foregroundColor(ClaudeColors.textPrimary)
-                            Text("Use your claude.ai Pro / Free login")
-                                .font(ClaudeFonts.sans(11.5))
+                if backend == .claudeAccount {
+                    if accountStore.isSignedIn {
+                        Button {
+                            onOpenSettings()
+                        } label: {
+                            HStack(spacing: 10) {
+                                Circle()
+                                    .fill(ClaudeColors.accent.opacity(0.16))
+                                    .frame(width: 32, height: 32)
+                                    .overlay(
+                                        ClaudeStarburstShape()
+                                            .fill(ClaudeColors.accent)
+                                            .frame(width: 16, height: 16)
+                                    )
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(accountStore.accountEmail.isEmpty ? (accountStore.activeOrganization?.name ?? "Claude.ai Account") : accountStore.accountEmail)
+                                        .font(ClaudeFonts.sans(13.5, weight: .medium))
+                                        .foregroundColor(ClaudeColors.textPrimary)
+                                        .lineLimit(1)
+                                    Text("\(accountStore.activePlanLabel) plan · Native Sync")
+                                        .font(ClaudeFonts.sans(11.5))
+                                        .foregroundColor(ClaudeColors.textSecondary)
+                                }
+                                Spacer()
+                                ClaudeIconView(asset: "anthropicon_settings", size: 15)
+                                    .foregroundColor(ClaudeColors.textSecondary)
+                            }
+                            .padding(10)
+                            .background(ClaudeColors.surface)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Button {
+                            onOpenAuth()
+                            onClose()
+                        } label: {
+                            HStack(spacing: 10) {
+                                ClaudeIconView(asset: "anthropicon_globe", size: 16)
+                                    .foregroundColor(.white)
+                                Text("Sign in to Claude.ai")
+                                    .font(ClaudeFonts.sans(14, weight: .semibold))
+                                    .foregroundColor(.white)
+                                Spacer()
+                                Image(systemName: "arrow.right")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.white.opacity(0.9))
+                            }
+                            .padding(10)
+                            .background(ClaudeColors.accent)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            onOpenSettings()
+                        } label: {
+                            HStack(spacing: 10) {
+                                ClaudeIconView(asset: "anthropicon_settings", size: 15)
+                                    .foregroundColor(ClaudeColors.textSecondary)
+                                Text("Settings & Modes")
+                                    .font(ClaudeFonts.sans(14, weight: .medium))
+                                    .foregroundColor(ClaudeColors.textPrimary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } else {
+                    Button {
+                        onSwitchToWeb()
+                        onClose()
+                    } label: {
+                        HStack(spacing: 10) {
+                            ClaudeIconView(asset: "anthropicon_globe", size: 16)
+                                .foregroundColor(ClaudeColors.accent)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Claude.ai Account Mode")
+                                    .font(ClaudeFonts.sans(14, weight: .medium))
+                                    .foregroundColor(ClaudeColors.textPrimary)
+                                Text("Use your claude.ai Pro / Free account")
+                                    .font(ClaudeFonts.sans(11.5))
+                                    .foregroundColor(ClaudeColors.textSecondary)
+                            }
+                            Spacer()
+                            Image(systemName: "arrow.right")
+                                .font(.system(size: 12))
                                 .foregroundColor(ClaudeColors.textSecondary)
                         }
-                        Spacer()
-                        Image(systemName: "arrow.right")
-                            .font(.system(size: 12))
-                            .foregroundColor(ClaudeColors.textSecondary)
+                        .padding(10)
+                        .background(ClaudeColors.surface)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
-                    .padding(10)
-                    .background(ClaudeColors.surface)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                }
-                .buttonStyle(.plain)
+                    .buttonStyle(.plain)
 
-                Button {
-                    onOpenSettings()
-                } label: {
-                    HStack(spacing: 10) {
-                        Circle()
-                            .fill(ClaudeColors.accent.opacity(0.16))
-                            .frame(width: 30, height: 30)
-                            .overlay(
-                                ClaudeStarburstShape()
-                                    .fill(ClaudeColors.accent)
-                                    .frame(width: 15, height: 15)
-                            )
-                        Text("Settings & API Key")
-                            .font(ClaudeFonts.sans(14, weight: .medium))
-                            .foregroundColor(ClaudeColors.textPrimary)
-                        Spacer()
-                        ClaudeIconView(asset: "anthropicon_settings", size: 15)
-                            .foregroundColor(ClaudeColors.textSecondary)
+                    Button {
+                        onOpenSettings()
+                    } label: {
+                        HStack(spacing: 10) {
+                            Circle()
+                                .fill(ClaudeColors.accent.opacity(0.16))
+                                .frame(width: 30, height: 30)
+                                .overlay(
+                                    ClaudeStarburstShape()
+                                        .fill(ClaudeColors.accent)
+                                        .frame(width: 15, height: 15)
+                                )
+                            Text("Settings & API Key")
+                                .font(ClaudeFonts.sans(14, weight: .medium))
+                                .foregroundColor(ClaudeColors.textPrimary)
+                            Spacer()
+                            ClaudeIconView(asset: "anthropicon_settings", size: 15)
+                                .foregroundColor(ClaudeColors.textSecondary)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 6)
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 6)
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
             .padding(12)
         }
