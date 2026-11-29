@@ -35,7 +35,7 @@ final class ClaudeModuleLoader {
 
         let baseCache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        self.cacheDir = baseCache.appendingPathComponent("ClaudeModulesV3", isDirectory: true)
+        self.cacheDir = baseCache.appendingPathComponent("ClaudeModulesV4", isDirectory: true)
         try? FileManager.default.createDirectory(at: self.cacheDir, withIntermediateDirectories: true)
     }
 
@@ -260,6 +260,11 @@ final class ClaudeModuleLoader {
                 if webView === controller.mainWebView {
                     controller.transpiledModulesCount += loadedCount
                 }
+                guard let wvURL = webView.url, wvURL.scheme != "about" else {
+                    throw NSError(domain: "ClaudeModuleEval", code: -3, userInfo: [
+                        NSLocalizedDescriptionKey: "Aborted DynImport resolve: frame at \(webView.url?.absoluteString ?? "nil")"
+                    ])
+                }
                 let esc = Self.jsEscape(resolvedURL)
                 _ = try await self.evalPageJS("window.__clResolveDyn(\(callId),\"\(esc)\");", in: webView)
             } catch {
@@ -469,6 +474,11 @@ final class ClaudeModuleLoader {
         func flushBatch() async throws {
             guard !batchEntries.isEmpty else { return }
             guard !Task.isCancelled, epoch == state.navEpoch else { return }
+            guard let wvURL = webView.url, wvURL.scheme != "about" else {
+                throw NSError(domain: "ClaudeModuleEval", code: -3, userInfo: [
+                    NSLocalizedDescriptionKey: "Aborted eval: WebView at \(webView.url?.absoluteString ?? "nil") (epoch \(epoch))"
+                ])
+            }
 
             let script = batchEntries.map(\.wrapped).joined(separator: "\n")
             do {

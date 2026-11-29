@@ -35,6 +35,8 @@ final class ClaudeWebController: NSObject, ObservableObject {
     let moduleLoader = ClaudeModuleLoader()
     weak var mainWebView: WKWebView?
     fileprivate var currentPreset: WebUserAgentPreset = .safari26
+    fileprivate var processCrashCount: Int = 0
+    fileprivate var lastProcessCrashAt: Date?
     private var ruleInstallTask: Task<Bool, Never>?
     private var progressObs: NSKeyValueObservation?
     private var canGoBackObs: NSKeyValueObservation?
@@ -42,7 +44,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
     private var urlObs: NSKeyValueObservation?
 
     static let homeURL = URL(string: "https://claude.ai")!
-    private static let cacheFlushVersionKey = "claude16_web_cache_flushed_v106"
+    private static let cacheFlushVersionKey = "claude16_web_cache_flushed_v107"
 
     // Flat DFA-safe WebKit WKContentRuleList rules (no optional group quantifiers that can fail URLFilterParser).
     static let assetsBlockRuleJSON = #"""
@@ -167,6 +169,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
         loadError = nil
         outOfDateNoticeDetected = false
         capturedJSErrors.removeAll()
+        processCrashCount = 0
         if let wv = mainWebView {
             moduleLoader.resetForNewNavigation(webView: wv)
         }
@@ -191,6 +194,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
         loadError = nil
         outOfDateNoticeDetected = false
         capturedJSErrors.removeAll()
+        processCrashCount = 0
         if let wv = mainWebView {
             moduleLoader.resetForNewNavigation(webView: wv)
         }
@@ -223,6 +227,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
         if reloadPage {
             outOfDateNoticeDetected = false
             capturedJSErrors.removeAll()
+            processCrashCount = 0
             moduleLoader.resetForNewNavigation(webView: wv)
             Task { @MainActor in
                 _ = await ensureContentRuleListInstalled(on: wv.configuration.userContentController)
@@ -288,41 +293,56 @@ final class ClaudeWebController: NSObject, ObservableObject {
         })();
         """#
         webView.evaluateJavaScript(js, in: nil, in: .page) { [weak self, weak webView] result in
-            guard case .success(let val) = result, let dict = val as? [String: Any] else { return }
-            Task { @MainActor in
-                guard let self else { return }
-                if let urlStr = dict["url"] as? String, !urlStr.isEmpty, let u = URL(string: urlStr) {
-                    self.currentURL = u
-                } else if let wvUrl = webView?.url {
-                    self.currentURL = wvUrl
-                }
-                self.pageTitle = dict["title"] as? String ?? ""
-                self.navigatorPlatform = dict["platform"] as? String ?? ""
-                self.visibleTextSnippet = dict["text"] as? String ?? ""
-                self.htmlSnippet = dict["html"] as? String ?? ""
-                self.loaderDiagnostics = [
-                    "readyState": dict["readyState"] as? String ?? "",
-                    "modsCount": "\(dict["modsCount"] ?? -1)",
-                    "importMapCount": "\(dict["importMapCount"] ?? -1)",
-                    "rootLen": "\(dict["rootLen"] ?? -1)",
-                    "cannotStartHidden": dict["cannotStartHidden"] as? String ?? "",
-                    "bootEntries": dict["bootEntries"] as? String ?? ""
-                ]
-                if let errs = dict["errs"] as? [String], !errs.isEmpty {
-                    for e in errs where !self.capturedJSErrors.contains(e) {
-                        self.capturedJSErrors.append(e)
+            switch result {
+            case .failure(let err):
+                Task { @MainActor in
+                    guard let self else { return }
+                    let msg = "Snapshot failed (@ \(webView?.url?.absoluteString ?? "nil")): \(err.localizedDescription)"
+                    if !self.capturedJSErrors.contains(msg) {
+                        self.capturedJSErrors.append(msg)
                     }
                 }
-                let lower = self.visibleTextSnippet.lowercased()
-                if lower.contains("out of date") || lower.contains("browser is unsupported") {
-                    self.outOfDateNoticeDetected = true
+            case .success(let val):
+                guard let dict = val as? [String: Any] else { return }
+                Task { @MainActor in
+                    guard let self else { return }
+                    if let urlStr = dict["url"] as? String, !urlStr.isEmpty, let u = URL(string: urlStr) {
+                        self.currentURL = u
+                    } else if let wvUrl = webView?.url {
+                        self.currentURL = wvUrl
+                    }
+                    self.pageTitle = dict["title"] as? String ?? ""
+                    self.navigatorPlatform = dict["platform"] as? String ?? ""
+                    self.visibleTextSnippet = dict["text"] as? String ?? ""
+                    self.htmlSnippet = dict["html"] as? String ?? ""
+                    self.loaderDiagnostics = [
+                        "readyState": dict["readyState"] as? String ?? "",
+                        "modsCount": "\(dict["modsCount"] ?? -1)",
+                        "importMapCount": "\(dict["importMapCount"] ?? -1)",
+                        "rootLen": "\(dict["rootLen"] ?? -1)",
+                        "cannotStartHidden": dict["cannotStartHidden"] as? String ?? "",
+                        "bootEntries": dict["bootEntries"] as? String ?? ""
+                    ]
+                    if let errs = dict["errs"] as? [String], !errs.isEmpty {
+                        for e in errs where !self.capturedJSErrors.contains(e) {
+                            self.capturedJSErrors.append(e)
+                        }
+                    }
+                    let lower = self.visibleTextSnippet.lowercased()
+                    if lower.contains("out of date") || lower.contains("browser is unsupported") {
+                        self.outOfDateNoticeDetected = true
+                    }
                 }
             }
         }
     }
 
     func diagnosticsReport() -> String {
+        let info = Bundle.main.infoDictionary
+        let shortVer = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let buildVer = info?["CFBundleVersion"] as? String ?? "?"
         var lines: [String] = []
+        lines.append("App Version: \(shortVer) (\(buildVer))")
         lines.append("Device iOS: \(UIDevice.current.systemVersion)")
         lines.append("Profile: \(currentPreset.label)")
         lines.append("Configured UA: \(currentPreset.userAgentString)")
@@ -334,6 +354,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
             lines.append("Loader State: \(ldiag)")
         }
         lines.append("URL: \(currentURL?.absoluteString ?? "nil")")
+        lines.append("Live WebView URL: \(mainWebView?.url?.absoluteString ?? "nil")")
         lines.append("Page Title: \(pageTitle)")
         if let status = lastHTTPStatus {
             lines.append("Last Main HTTP Status: \(status)")
@@ -1835,6 +1856,25 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
             };
         }
     });
+
+    // 11. Guard iOS 16.0 WebKit against nested blob module Workers (code-cache / ant-rum-worker)
+    safeRun(function() {
+        if (typeof globalThis.Worker === 'function') {
+            var OrigWorker = globalThis.Worker;
+            var PatchedWorker = function(scriptURL, options) {
+                var u = String(scriptURL || '');
+                var isModBlob = options && options.type === 'module' && u.indexOf('blob:') === 0;
+                var wname = options && options.name ? String(options.name) : '';
+                if (isModBlob && (wname === 'code-cache' || wname === 'ant-rum-worker')) {
+                    throw new TypeError('Module blob Worker skipped on iOS 16: ' + wname);
+                }
+                return options !== undefined ? new OrigWorker(scriptURL, options) : new OrigWorker(scriptURL);
+            };
+            PatchedWorker.prototype = OrigWorker.prototype;
+            try { Object.setPrototypeOf(PatchedWorker, OrigWorker); } catch (_) {}
+            globalThis.Worker = PatchedWorker;
+        }
+    });
     """#
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler {
@@ -1986,6 +2026,32 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             handleError(error)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            MainActor.assumeIsolated {
+                controller.moduleLoader.resetForNewNavigation(webView: webView)
+                let last = controller.currentURL?.absoluteString ?? "nil"
+                let msg = "WebContent process terminated @ \(last) (modsLoaded=\(controller.transpiledModulesCount))"
+                if !controller.capturedJSErrors.contains(msg) {
+                    controller.capturedJSErrors.append(msg)
+                }
+                if webView === controller.mainWebView {
+                    controller.isLoading = false
+                    let now = Date()
+                    if controller.processCrashCount < 2,
+                       controller.lastProcessCrashAt.map({ now.timeIntervalSince($0) > 4 }) ?? true {
+                        controller.processCrashCount += 1
+                        controller.lastProcessCrashAt = now
+                        let target = controller.currentURL ?? ClaudeWebController.homeURL
+                        var req = URLRequest(url: target, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
+                        req.setValue(controller.currentPreset.userAgentString, forHTTPHeaderField: "User-Agent")
+                        webView.load(req)
+                    } else {
+                        controller.loadError = "WebKit WebContent process crashed repeatedly on this page."
+                    }
+                }
+            }
         }
 
         private func handleError(_ error: Error) {
