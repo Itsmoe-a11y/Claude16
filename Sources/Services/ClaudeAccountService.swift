@@ -156,17 +156,22 @@ final class ClaudeAccountService {
         let payload: [String: Any] = [
             "utc_offset": utcOffset,
             "email_address": trimmedEmail,
-            "login_intent": "email",
+            "login_intent": "magic_link",
             "locale": "en-US",
             "source": "claude"
         ]
-        _ = try await performData(
+        let (data, _) = try await performData(
             path: "/api/auth/send_magic_link",
             method: "POST",
             jsonBody: payload,
             refererPath: "/login",
             requiresAuth: false
         )
+
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let ssoURL = json["sso_url"] as? String, !ssoURL.isEmpty {
+            throw ClaudeAccountError.challengeRequired("This email uses Single Sign-On (SSO). Please use Browser Sign-In or Session Key.")
+        }
     }
 
     func verifyEmailCode(email: String, code: String) async throws -> (sessionKey: String, cookieHeader: String) {
@@ -740,13 +745,27 @@ final class ClaudeAccountService {
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             let errObj = json["error"] as? [String: Any]
             let errType = (errObj?["type"] as? String ?? json["type"] as? String ?? "").lowercased()
+            let errCode = (errObj?["error_code"] as? String ?? json["error_code"] as? String ?? "").lowercased()
+
+            var detailText: String?
+            if let dStr = json["detail"] as? String {
+                detailText = dStr
+            } else if let dList = json["detail"] as? [[String: Any]] {
+                let parts = dList.compactMap { $0["msg"] as? String }
+                if !parts.isEmpty { detailText = parts.joined(separator: "; ") }
+            }
+
             let message = (errObj?["message"] as? String)
                 ?? (json["message"] as? String)
-                ?? (json["detail"] as? String)
+                ?? detailText
                 ?? rawText
 
-            if errType.contains("hcaptcha") || lower.contains("hcaptcha") || lower.contains("captcha") {
-                return .challengeRequired("Claude.ai asked for interactive verification. Use Browser Sign-In or Safari to sign in.")
+            if errType.contains("hcaptcha")
+                || errCode.contains("attestation")
+                || lower.contains("hcaptcha")
+                || lower.contains("captcha")
+                || lower.contains("client_attestation") {
+                return .challengeRequired("Claude.ai requires interactive verification for this sign-in. Use Browser Sign-In or paste your Session Key.")
             }
             if statusCode == 401 || errType.contains("permission") || errType.contains("authentication") {
                 return .sessionExpired(message)

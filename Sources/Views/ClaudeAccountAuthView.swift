@@ -404,7 +404,7 @@ struct ClaudeBrowserSignInSheet: View {
     @ObservedObject private var accountStore = ClaudeAccountStore.shared
 
     @AppStorage("web_ua_preset_v2") private var uaPresetRaw = WebUserAgentPreset.safari26.rawValue
-    @AppStorage("web_compat_mode_v1") private var compatModeRaw = WebCompatMode.noThirdParty.rawValue
+    @AppStorage("web_auth_compat_mode_v1") private var compatModeRaw = WebCompatMode.standard.rawValue
 
     let onCapturedSession: () -> Void
 
@@ -416,7 +416,7 @@ struct ClaudeBrowserSignInSheet: View {
     }
 
     private var compatMode: WebCompatMode {
-        WebCompatMode(rawValue: compatModeRaw) ?? .noThirdParty
+        WebCompatMode(rawValue: compatModeRaw) ?? .standard
     }
 
     var body: some View {
