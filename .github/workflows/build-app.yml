@@ -13,11 +13,16 @@ on:
         required: false
         type: boolean
         default: true
+      bundle_cyberkit:
+        description: 'Embed Safari 18 WebKit (CyberKit) into Claude16'
+        required: false
+        type: boolean
+        default: true
       release_tag:
-        description: 'Release Tag (defaults to v1.1.1)'
+        description: 'Release Tag (defaults to v1.2.0)'
         required: false
         type: string
-        default: 'v1.1.1'
+        default: 'v1.2.0'
 
 permissions:
   contents: write
@@ -269,19 +274,54 @@ jobs:
           subprocess.run([jsc, parse_check_path], check=True)
           PYEOF
 
+      - name: Cache CyberKit Safari 18 WebKit Package
+        if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.bundle_cyberkit == 'true' }}
+        id: cache_cyberkit
+        uses: actions/cache@v4
+        with:
+          path: /tmp/cyberkit
+          key: cyberkit-v0.0.9-nightly.01-ios16-v1
+
+      - name: Download CyberKit Safari 18 WebKit (iOS 16)
+        if: ${{ (github.event_name != 'workflow_dispatch' || github.event.inputs.bundle_cyberkit == 'true') && steps.cache_cyberkit.outputs.cache-hit != 'true' }}
+        run: |
+          mkdir -p /tmp/cyberkit
+          curl -fsSL -o /tmp/cyberkit/MobileMiniBrowser16.tipa \
+            "https://github.com/CyberKitGroup/CyberKit/releases/download/v0.0.9-nightly.01/com.matthewbenedict.mobileminibrowser16_0.0.9-nightly.01.tipa"
+          ls -lh /tmp/cyberkit/MobileMiniBrowser16.tipa
+
       - name: Compile and Package Claude16
         run: |
-          ./tools/build-app.sh "$GITHUB_WORKSPACE"
+          if [ "${{ github.event_name != 'workflow_dispatch' || github.event.inputs.bundle_cyberkit == 'true' }}" = "true" ]; then
+            CYBERKIT_TIPA_PATH=/tmp/cyberkit/MobileMiniBrowser16.tipa ./tools/build-app.sh "$GITHUB_WORKSPACE"
+          else
+            ./tools/build-app.sh "$GITHUB_WORKSPACE"
+          fi
 
       - name: Verify IPA Structure & Entitlements
         run: |
           ls -lh "$GITHUB_WORKSPACE/Claude16.ipa" "$GITHUB_WORKSPACE/Claude16.tipa"
-          mkdir -p /tmp/verify
+          rm -rf /tmp/verify && mkdir -p /tmp/verify
           unzip -q "$GITHUB_WORKSPACE/Claude16.ipa" -d /tmp/verify
           ldid -e /tmp/verify/Payload/Claude.app/Claude
           if ! ldid -e /tmp/verify/Payload/Claude.app/Claude | grep -q "application-identifier"; then
-            echo "FATAL: Entitlements missing from final binary!" >&2
+            echo "FATAL: application-identifier missing from final binary!" >&2
             exit 1
+          fi
+          if [ "${{ github.event_name != 'workflow_dispatch' || github.event.inputs.bundle_cyberkit == 'true' }}" = "true" ]; then
+            otool -L /tmp/verify/Payload/Claude.app/Claude
+            if ! otool -L /tmp/verify/Payload/Claude.app/Claude | grep -q "@rpath/WebKit.framework/WebKit"; then
+              echo "FATAL: Bundled CyberKit @rpath/WebKit.framework/WebKit not linked!" >&2
+              exit 1
+            fi
+            if [ ! -f /tmp/verify/Payload/Claude.app/Frameworks/WebKit.framework/WebKit ]; then
+              echo "FATAL: Bundled CyberKit WebKit.framework missing!" >&2
+              exit 1
+            fi
+            if ! ldid -e /tmp/verify/Payload/Claude.app/Claude | grep -q "platform-application"; then
+              echo "FATAL: CyberKit platform-application entitlement missing!" >&2
+              exit 1
+            fi
           fi
           echo "SUCCESS: Claude16 binary verified for iOS 16.0."
 
@@ -298,18 +338,18 @@ jobs:
         if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.upload_release == 'true') }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.1.1' }}
-          name: "Claude16 ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.1.1' }}"
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.2.0' }}
+          name: "Claude16 ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.2.0' }}"
           body: |
             ## Claude for iOS 16.0+
 
-            Native iOS 16.0+ Claude client matching the official native Claude app architecture, built for **TrollStore**.
+            Native iOS 16.0+ Claude client with **embedded Safari 18 WebKit (CyberKit)** for **TrollStore** and jailbroken devices.
 
             ### Features:
-            - **Native Claude.ai Account Mode** (Default): Full SwiftUI client connected directly to `claude.ai/api`—synced cloud conversations, Extended Thinking, photo/file uploads, and multi-org support without `WKWebView` crashes.
-            - **3 Sign-In Options**: Native Email Code (`send_magic_link` / `verify_magic_link`), Interactive Browser cookie harvester, or Safari / `sessionKey` cookie import.
-            - **Native API Key Mode**: Direct Anthropic Messages API (`console.anthropic.com`) client with local encrypted chat storage and live model syncing.
-            - **Web Fallback Mode**: Optional WebKit browser mode with iOS 16.0 JS compatibility polyfills.
+            - **Bundled Safari 18 WebKit (CyberKit `safari-7619.1.26.31`)**: Replaces iOS 16.0's crashing/outdated system `WKWebView` inside `Claude16` so Browser Sign-In and Web mode run natively on a modern Safari 18 engine.
+            - **Native Claude.ai Account Mode** (Default): Full SwiftUI client connected directly to `claude.ai/api`—synced cloud conversations, Extended Thinking, photo/file uploads, and multi-org support.
+            - **3 Sign-In Options**: Interactive Safari 18 Browser Sign-In (auto-captures `sessionKey`), Email Code, or Session Key import.
+            - **Native API Key Mode**: Direct Anthropic Messages API (`console.anthropic.com`) client with local encrypted chat storage.
           files: |
             Claude16.ipa
             Claude16.tipa

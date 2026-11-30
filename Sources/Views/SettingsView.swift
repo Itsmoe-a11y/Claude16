@@ -138,6 +138,15 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    HStack {
+                        Text("WebKit Engine")
+                        Spacer()
+                        Text(ClaudeWebController.webKitEngineSummary)
+                            .font(ClaudeFonts.sans(12.5))
+                            .foregroundColor(ClaudeColors.textSecondary)
+                            .multilineTextAlignment(.trailing)
+                    }
+
                     Picker("Browser Profile", selection: $uaPresetRaw) {
                         ForEach(WebUserAgentPreset.allCases) { preset in
                             Text(preset.label).tag(preset.rawValue)

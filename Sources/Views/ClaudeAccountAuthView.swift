@@ -301,7 +301,7 @@ struct ClaudeAccountAuthView: View {
                 .font(ClaudeFonts.sans(15, weight: .semibold))
                 .foregroundColor(ClaudeColors.textPrimary)
 
-            Text("Sign in with Google, Apple, Email, or SSO inside an isolated browser sheet. Once login finishes, your session cookie is saved securely and the browser closes automatically.")
+            Text("Sign in with Google, Apple, Email, or SSO inside an isolated browser sheet (\(ClaudeWebController.webKitEngineSummary)). Once login finishes, your session cookie is saved securely and the browser closes automatically.")
                 .font(ClaudeFonts.sans(12.5))
                 .foregroundColor(ClaudeColors.textSecondary)
 
@@ -408,7 +408,9 @@ struct ClaudeBrowserSignInSheet: View {
 
     let onCapturedSession: () -> Void
 
-    @State private var statusBanner = "Sign in on claude.ai. Claude16 will capture your session automatically."
+    @State private var statusBanner = ClaudeWebController.isBundledCyberKitActive
+        ? "Safari 18 Engine (CyberKit) active. Sign in on claude.ai — session saves automatically."
+        : "Sign in on claude.ai. Claude16 will capture your session automatically."
     @State private var capturedOnce = false
 
     private var uaPreset: WebUserAgentPreset {

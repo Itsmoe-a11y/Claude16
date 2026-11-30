@@ -52,6 +52,19 @@ final class ClaudeWebController: NSObject, ObservableObject {
     static let homeURL = URL(string: "https://claude.ai")!
     var initialURL: URL
 
+    /// True when the bundled Safari 18+ CyberKit framework is loaded from `@rpath`.
+    static var isBundledCyberKitActive: Bool {
+        Bundle(for: WKWebView.self).bundlePath.hasPrefix(Bundle.main.bundlePath)
+    }
+
+    static var webKitEngineSummary: String {
+        let bundle = Bundle(for: WKWebView.self)
+        let ver = (bundle.infoDictionary?["CFBundleVersion"] as? String) ?? "unknown"
+        return isBundledCyberKitActive
+            ? "Bundled CyberKit Safari 18 (\(ver))"
+            : "System WebKit (\(ver))"
+    }
+
     init(initialURL: URL = ClaudeWebController.homeURL) {
         self.initialURL = initialURL
         super.init()
@@ -168,6 +181,47 @@ final class ClaudeWebController: NSObject, ObservableObject {
     ]
     """#
 
+    // Third-party tracker/captcha blocklist without blocking claude.ai's native ES modules (used with Safari 18 CyberKit).
+    static let thirdPartyOnlyBlockRuleJSON = #"""
+    [
+      {
+        "trigger": {
+          "url-filter": "^https://.*\\.hcaptcha\\.com/.*",
+          "if-domain": ["*claude.ai", "*claude.com", "*anthropic.com", "*hcaptcha.com"]
+        },
+        "action": { "type": "block" }
+      },
+      {
+        "trigger": {
+          "url-filter": "^https://s-cdn\\.anthropic\\.com/.*",
+          "if-domain": ["*claude.ai", "*claude.com", "*anthropic.com"]
+        },
+        "action": { "type": "block" }
+      },
+      {
+        "trigger": {
+          "url-filter": "^https://.*\\.intercomcdn\\.com/.*",
+          "if-domain": ["*claude.ai", "*claude.com", "*anthropic.com"]
+        },
+        "action": { "type": "block" }
+      },
+      {
+        "trigger": {
+          "url-filter": "^https://widget\\.intercom\\.io/.*",
+          "if-domain": ["*claude.ai", "*claude.com", "*anthropic.com"]
+        },
+        "action": { "type": "block" }
+      },
+      {
+        "trigger": {
+          "url-filter": "^https://.*\\.datadoghq\\.com/.*",
+          "if-domain": ["*claude.ai", "*claude.com", "*anthropic.com"]
+        },
+        "action": { "type": "block" }
+      }
+    ]
+    """#
+
     func configureObservers(for webView: WKWebView, preset: WebUserAgentPreset, compatMode: WebCompatMode) {
         self.mainWebView = webView
         self.currentPreset = preset
@@ -214,6 +268,16 @@ final class ClaudeWebController: NSObject, ObservableObject {
     @discardableResult
     private func ensureContentRuleListInstalled(on ucc: WKUserContentController) async -> Bool {
         let mode = currentCompatMode
+        let usingCyberKit = Self.isBundledCyberKitActive
+
+        if usingCyberKit && mode == .standard {
+            ruleInstallTask = nil
+            ucc.removeAllContentRuleLists()
+            compiledRuleMode = mode
+            contentRuleActive = false
+            return true
+        }
+
         if contentRuleActive && compiledRuleMode == mode { return true }
         if compiledRuleMode != mode {
             ruleInstallTask = nil
@@ -222,9 +286,19 @@ final class ClaudeWebController: NSObject, ObservableObject {
         if let existing = ruleInstallTask {
             return await existing.value
         }
-        let useNo3P = (mode == .noThirdParty)
-        let ruleId = useNo3P ? "ClaudeAssetsJSBlockerNo3P_V2" : "ClaudeAssetsJSBlockerV2"
-        let ruleJSON = useNo3P ? Self.noThirdPartyBlockRuleJSON : Self.assetsBlockRuleJSON
+
+        let ruleId: String
+        let ruleJSON: String
+        if usingCyberKit && mode == .noThirdParty {
+            ruleId = "ClaudeThirdPartyOnlyV1"
+            ruleJSON = Self.thirdPartyOnlyBlockRuleJSON
+        } else if mode == .noThirdParty {
+            ruleId = "ClaudeAssetsJSBlockerNo3P_V2"
+            ruleJSON = Self.noThirdPartyBlockRuleJSON
+        } else {
+            ruleId = "ClaudeAssetsJSBlockerV2"
+            ruleJSON = Self.assetsBlockRuleJSON
+        }
         let task = Task<Bool, Never> { @MainActor [weak self] in
             guard let self else { return false }
             do {
@@ -460,6 +534,7 @@ final class ClaudeWebController: NSObject, ObservableObject {
         var lines: [String] = []
         lines.append("App Version: \(shortVer) (\(buildVer))")
         lines.append("Device iOS: \(UIDevice.current.systemVersion)")
+        lines.append("WebKit Engine: \(Self.webKitEngineSummary)")
         lines.append("Profile: \(currentPreset.label)")
         lines.append("Compat Mode: \(currentCompatMode.label)")
         lines.append("Configured UA: \(currentPreset.userAgentString)")
@@ -577,6 +652,20 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
     }
 
     private func installUserScripts(on ucc: WKUserContentController, isDesktop: Bool) {
+        if ClaudeWebController.isBundledCyberKitActive {
+            ucc.addUserScript(WKUserScript(
+                source: Self.buildCyberKitStartScript(isDesktop: isDesktop),
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            ))
+            ucc.addUserScript(WKUserScript(
+                source: Self.polishCSSJS,
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true
+            ))
+            return
+        }
+
         ucc.addUserScript(WKUserScript(
             source: Self.buildStartScript(isDesktop: isDesktop),
             injectionTime: .atDocumentStart,
@@ -592,6 +681,35 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true
         ))
+    }
+
+    private static func buildCyberKitStartScript(isDesktop: Bool) -> String {
+        let desktopFlag = isDesktop ? "true" : "false"
+        return """
+        (function() {
+            window.__claude16Errors = window.__claude16Errors || [];
+            if (\(desktopFlag)) {
+                try {
+                    Object.defineProperty(Navigator.prototype, 'platform', {
+                        get: function() { return 'MacIntel'; },
+                        configurable: true
+                    });
+                } catch (_) {}
+            }
+            window.addEventListener('error', function(e) {
+                try {
+                    var msg = e && e.message ? String(e.message) : 'Script error';
+                    if (window.__claude16Errors.length < 30) window.__claude16Errors.push(msg);
+                } catch (_) {}
+            }, true);
+            window.addEventListener('unhandledrejection', function(e) {
+                try {
+                    var reason = e && e.reason ? String(e.reason.message || e.reason) : 'Unhandled rejection';
+                    if (window.__claude16Errors.length < 30) window.__claude16Errors.push(reason);
+                } catch (_) {}
+            });
+        })();
+        """
     }
 
     // MARK: - Injected iOS 16 WebKit Scripts
@@ -2233,7 +2351,7 @@ struct ClaudeWebViewRepresentable: UIViewRepresentable {
                        controller.lastProcessCrashAt.map({ now.timeIntervalSince($0) > 4 }) ?? true {
                         controller.processCrashCount += 1
                         controller.lastProcessCrashAt = now
-                        let target = controller.currentURL ?? ClaudeWebController.homeURL
+                        let target = controller.currentURL ?? controller.initialURL
                         var req = URLRequest(url: target, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
                         req.setValue(controller.currentPreset.userAgentString, forHTTPHeaderField: "User-Agent")
                         webView.load(req)

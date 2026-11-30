@@ -46,11 +46,16 @@ if command -v ldid >/dev/null 2>&1; then
     ldid -S"$ROOT_DIR/Resources/entitlements.plist" "$BUILD_DIR/Payload/Claude.app/Claude"
 fi
 
+if [ -n "${CYBERKIT_TIPA_PATH:-}" ] && [ -f "${CYBERKIT_TIPA_PATH}" ]; then
+    echo "==> Embedding bundled Safari 18 WebKit (CyberKit)..."
+    "$ROOT_DIR/tools/inject-cyberkit.sh" "$BUILD_DIR/Payload/Claude.app" "$CYBERKIT_TIPA_PATH"
+fi
+
 mkdir -p "$OUTPUT_DIR"
 cd "$BUILD_DIR"
 
 echo "==> Packaging .ipa and .tipa..."
-zip -q -r9 "$OUTPUT_DIR/Claude16.ipa" Payload
+zip -q -r9 -y "$OUTPUT_DIR/Claude16.ipa" Payload
 cp "$OUTPUT_DIR/Claude16.ipa" "$OUTPUT_DIR/Claude16.tipa"
 
 echo "==> Packaging complete:"
