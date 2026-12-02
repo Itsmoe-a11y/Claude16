@@ -24,7 +24,7 @@ for tool in xcodegen xcodebuild xcrun zip unzip ldid; do
     fi
 done
 
-if [ ! -s "$ROOT_DIR/build/GeckoDist/bin/XUL" ] || [ ! -s "$ROOT_DIR/build/GeckoDist/runtime/omni.ja" ]; then
+if [ ! -s "$ROOT_DIR/build/GeckoDist/bin/XUL" ] || [ ! -s "$ROOT_DIR/build/GeckoDist/runtime/dependentlibs.list" ]; then
     echo "==> GeckoDist missing; running tools/prepare-gecko.sh..."
     "$ROOT_DIR/tools/prepare-gecko.sh"
 fi

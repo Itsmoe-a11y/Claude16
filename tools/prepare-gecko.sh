@@ -118,8 +118,12 @@ if [ ! -s "$DIST_DIR/bin/XUL" ]; then
     echo "FATAL: $DIST_DIR/bin/XUL missing or empty after extraction" >&2
     exit 1
 fi
-if [ ! -s "$DIST_DIR/runtime/omni.ja" ]; then
-    echo "FATAL: $DIST_DIR/runtime/omni.ja missing or empty after extraction" >&2
+if [ ! -s "$DIST_DIR/runtime/dependentlibs.list" ]; then
+    echo "FATAL: $DIST_DIR/runtime/dependentlibs.list missing or empty after extraction" >&2
+    exit 1
+fi
+if [ ! -s "$DIST_DIR/runtime/omni.ja" ] && [ ! -s "$DIST_DIR/runtime/greprefs.js" ]; then
+    echo "FATAL: Neither omni.ja nor greprefs.js found in $DIST_DIR/runtime!" >&2
     exit 1
 fi
 

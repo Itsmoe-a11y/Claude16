@@ -108,19 +108,19 @@ jobs:
           runtime_dir = os.path.join(dist_dir, "runtime")
 
           xul_candidates = []
-          omni_candidates = []
+          rt_candidates = []
           for root, _, files in os.walk(src_root):
               for fn in files:
                   full = os.path.join(root, fn)
                   if fn == "XUL" and os.path.isfile(full):
                       xul_candidates.append(full)
-                  elif fn == "omni.ja" and os.path.isfile(full):
-                      omni_candidates.append(full)
+                  elif fn in {"omni.ja", "greprefs.js"} and os.path.isfile(full):
+                      rt_candidates.append(full)
 
           if not xul_candidates:
               raise SystemExit("FATAL: Built XUL binary not found under reynard-src")
-          if not omni_candidates:
-              raise SystemExit("FATAL: Built omni.ja runtime archive not found under reynard-src")
+          if not rt_candidates:
+              raise SystemExit("FATAL: Built Gecko runtime files (omni.ja/greprefs.js) not found under reynard-src")
 
           xul_path = max(xul_candidates, key=lambda p: os.path.getsize(p))
           xul_dir = os.path.dirname(xul_path)
@@ -134,15 +134,14 @@ jobs:
                       shutil.copy2(p, os.path.join(bin_dir, fn))
                       os.chmod(os.path.join(bin_dir, fn), 0o755)
 
-          omni_path = max(omni_candidates, key=lambda p: os.path.getsize(p))
-          rt_src = os.path.dirname(omni_path)
+          rt_src = os.path.dirname(max(rt_candidates, key=lambda p: os.path.getsize(p)))
           for root, dirs, files in os.walk(rt_src):
               dirs[:] = [d for d in sorted(dirs) if d not in {"_CodeSignature"} and not d.endswith(".dSYM")]
               rel = os.path.relpath(root, rt_src)
               dst_root = runtime_dir if rel == "." else os.path.join(runtime_dir, rel)
               os.makedirs(dst_root, exist_ok=True)
               for fn in sorted(files):
-                  if (fn.startswith("libswift") and fn.endswith(".dylib")) or fn in {"CodeResources", "xpcshell"}:
+                  if fn in {"XUL", "CodeResources", "xpcshell"} or fn.endswith(".dylib"):
                       continue
                   s = os.path.join(root, fn)
                   d = os.path.join(dst_root, fn)
@@ -153,7 +152,7 @@ jobs:
           PYEOF
 
           test -s GeckoDist/bin/XUL
-          test -s GeckoDist/runtime/omni.ja
+          test -s GeckoDist/runtime/dependentlibs.list
           ls -lh GeckoDist/bin GeckoDist/runtime
 
       - name: Upload GeckoDist Artifact

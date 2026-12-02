@@ -299,7 +299,10 @@ jobs:
           MAIN_BIN="$APP_DIR/Claude"
           HELPER_BIN="$APP_DIR/PlugIns/Reynard Helper.appex/Reynard Helper"
           GECKOVIEW_BIN="$APP_DIR/Frameworks/GeckoView.framework/GeckoView"
-          OMNI_JA="$APP_DIR/Frameworks/GeckoView.framework/Frameworks/omni.ja"
+          RUNTIME_DIR="$APP_DIR/Frameworks/GeckoView.framework/Frameworks"
+          GREPREFS_JS="$RUNTIME_DIR/greprefs.js"
+          DEPLIBS_LIST="$RUNTIME_DIR/dependentlibs.list"
+          CHROME_MANIFEST="$RUNTIME_DIR/chrome.manifest"
           XUL_BIN="$APP_DIR/Frameworks/XUL"
           JIT_BIN="$APP_DIR/jb_ptrace_jit"
           EXT_MANIFEST="$APP_DIR/ClaudeCookieExtension/manifest.json"
@@ -308,7 +311,9 @@ jobs:
             "$MAIN_BIN" \
             "$HELPER_BIN" \
             "$GECKOVIEW_BIN" \
-            "$OMNI_JA" \
+            "$GREPREFS_JS" \
+            "$DEPLIBS_LIST" \
+            "$CHROME_MANIFEST" \
             "$XUL_BIN" \
             "$JIT_BIN" \
             "$EXT_MANIFEST"; do
