@@ -35,6 +35,7 @@ private final class PendingGeckoPrompt {
     }
 }
 
+@MainActor
 private final class GeckoAddonBridgeDelegate: AddonEmbedderDelegate {
     let cookieExtensionID: String
 
@@ -42,7 +43,6 @@ private final class GeckoAddonBridgeDelegate: AddonEmbedderDelegate {
         self.cookieExtensionID = cookieExtensionID
     }
 
-    @MainActor
     func addonController(
         _ controller: AddonRuntime,
         promptFor prompt: AddonPermissionPrompt
@@ -58,6 +58,7 @@ private final class GeckoAddonBridgeDelegate: AddonEmbedderDelegate {
     }
 }
 
+@MainActor
 private final class WeakGeckoSessionDelegateProxy:
     NavigationDelegate,
     ProgressDelegate,
@@ -238,6 +239,7 @@ final class GeckoBrowserController: NSObject, ObservableObject, AddonMessageDele
     )
 
     private static var isAddonInstalled = false
+    private static var hasAttemptedAddonInstall = false
     private static var addonInstallTask: Task<Void, Never>?
     private static let addonEmbedderDelegate = GeckoAddonBridgeDelegate(cookieExtensionID: cookieExtensionID)
 
@@ -300,10 +302,10 @@ final class GeckoBrowserController: NSObject, ObservableObject, AddonMessageDele
         isLoading = true
         loadError = nil
 
+        session.load(targetURL)
         Task { @MainActor [weak self] in
+            _ = self
             await Self.ensureCookieBridgeAddonInstalled()
-            guard let self, self.session.isOpen() else { return }
-            self.session.load(targetURL)
         }
     }
 
@@ -319,23 +321,24 @@ final class GeckoBrowserController: NSObject, ObservableObject, AddonMessageDele
         )
     }
 
-    private static func resolveCookieExtensionURL() -> URL? {
-        if let direct = Bundle.main.resourceURL?.appendingPathComponent("ClaudeCookieExtension/", isDirectory: true),
-           FileManager.default.fileExists(atPath: direct.appendingPathComponent("manifest.json").path) {
-            return direct
+    private static func resolveCookieExtensionXPIURL() -> URL? {
+        if let xpiURL = Bundle.main.url(forResource: "ClaudeCookieExtension", withExtension: "xpi"),
+           FileManager.default.fileExists(atPath: xpiURL.path) {
+            return xpiURL
         }
-        if let manifestURL = Bundle.main.url(
-            forResource: "manifest",
-            withExtension: "json",
-            subdirectory: "ClaudeCookieExtension"
-        ) {
-            return manifestURL.deletingLastPathComponent()
+        if let resourceXPI = Bundle.main.resourceURL?.appendingPathComponent("ClaudeCookieExtension.xpi"),
+           FileManager.default.fileExists(atPath: resourceXPI.path) {
+            return resourceXPI
         }
-        return Bundle.main.resourceURL?.appendingPathComponent("ClaudeCookieExtension/", isDirectory: true)
+        let bundleRootXPI = Bundle.main.bundleURL.appendingPathComponent("ClaudeCookieExtension.xpi")
+        if FileManager.default.fileExists(atPath: bundleRootXPI.path) {
+            return bundleRootXPI
+        }
+        return nil
     }
 
     private static func ensureCookieBridgeAddonInstalled() async {
-        if isAddonInstalled { return }
+        if isAddonInstalled || hasAttemptedAddonInstall { return }
         if let existingTask = addonInstallTask {
             await existingTask.value
             return
@@ -343,38 +346,35 @@ final class GeckoBrowserController: NSObject, ObservableObject, AddonMessageDele
 
         let task = Task<Void, Never> { @MainActor in
             defer { addonInstallTask = nil }
+            hasAttemptedAddonInstall = true
 
             if AddonRuntime.shared.delegate == nil {
                 AddonRuntime.shared.delegate = addonEmbedderDelegate
             }
 
-            guard let extURL = resolveCookieExtensionURL() else {
-                if (try? await AddonRuntime.shared.addon(byID: cookieExtensionID)) != nil {
-                    isAddonInstalled = true
-                }
+            if let existing = try? await AddonRuntime.shared.addon(byID: cookieExtensionID) {
+                _ = try? await AddonRuntime.shared.enable(existing, source: .app)
+                _ = try? await AddonRuntime.shared.setAllowedInPrivateBrowsing(existing, allowed: true)
+                isAddonInstalled = true
                 return
             }
 
-            let rawLocation = extURL.absoluteString
-            let location = rawLocation.hasSuffix("/") ? rawLocation : (rawLocation + "/")
+            guard let xpiURL = resolveCookieExtensionXPIURL() else {
+                return
+            }
 
             do {
-                let addon = try await AddonRuntime.shared.ensureBuiltIn(
-                    location: location,
-                    id: cookieExtensionID
+                let addon = try await AddonRuntime.shared.install(
+                    url: xpiURL.absoluteString,
+                    installMethod: .manager
                 )
+                _ = try? await AddonRuntime.shared.enable(addon, source: .app)
                 _ = try? await AddonRuntime.shared.setAllowedInPrivateBrowsing(addon, allowed: true)
                 isAddonInstalled = true
             } catch {
-                do {
-                    let addon = try await AddonRuntime.shared.install(url: location)
-                    _ = try? await AddonRuntime.shared.enable(addon, source: .app)
-                    _ = try? await AddonRuntime.shared.setAllowedInPrivateBrowsing(addon, allowed: true)
+                NSLog("[ClaudeGecko] Cookie bridge extension install failed: %@", error.localizedDescription)
+                if (try? await AddonRuntime.shared.addon(byID: cookieExtensionID)) != nil {
                     isAddonInstalled = true
-                } catch {
-                    if (try? await AddonRuntime.shared.addon(byID: cookieExtensionID)) != nil {
-                        isAddonInstalled = true
-                    }
                 }
             }
         }

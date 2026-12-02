@@ -37,6 +37,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.moe.claude16.GeckoView
         INFOPLIST_FILE: Vendor/GeckoView/Info.plist
         SWIFT_VERSION: "5.0"
+        SWIFT_APPROACHABLE_CONCURRENCY: "YES"
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
         DEFINES_MODULE: YES
         APPLICATION_EXTENSION_API_ONLY: YES
         CLANG_CXX_LANGUAGE_STANDARD: "gnu++20"
@@ -121,3 +123,14 @@ targets:
           - "$(inherited)"
           - "@executable_path/Frameworks"
           - "@loader_path/Frameworks"
+    postBuildScripts:
+      - name: Package ClaudeCookieExtension XPI
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          EXT_SRC="${SRCROOT}/Resources/ClaudeCookieExtension"
+          EXT_OUT="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/ClaudeCookieExtension.xpi"
+          if [ -d "$EXT_SRC" ]; then
+            rm -f "$EXT_OUT"
+            (cd "$EXT_SRC" && /usr/bin/zip -q -r -X "$EXT_OUT" .)
+          fi

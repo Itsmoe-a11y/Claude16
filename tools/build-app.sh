@@ -242,6 +242,10 @@ cp -R "$ROOT_DIR/build/GeckoDist/runtime/." "$RUNTIME_DEST/"
 find "$RUNTIME_DEST" -name "libswift*.dylib" -delete
 find "$RUNTIME_DEST" -name "_CodeSignature" -type d -prune -exec rm -rf {} +
 
+echo "==> Packaging ClaudeCookieExtension.xpi..."
+rm -f "$STAGE_APP/ClaudeCookieExtension.xpi"
+(cd "$ROOT_DIR/Resources/ClaudeCookieExtension" && /usr/bin/zip -q -r -X "$STAGE_APP/ClaudeCookieExtension.xpi" .)
+
 echo "==> Compiling jb_ptrace_jit helper..."
 # shellcheck disable=SC2086
 xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -Os \

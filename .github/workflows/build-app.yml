@@ -14,10 +14,10 @@ on:
         type: boolean
         default: true
       release_tag:
-        description: 'Release Tag (defaults to v1.2.2)'
+        description: 'Release Tag (defaults to v1.2.3)'
         required: false
         type: string
-        default: 'v1.2.2'
+        default: 'v1.2.3'
 
 permissions:
   contents: write
@@ -306,6 +306,7 @@ jobs:
           XUL_BIN="$APP_DIR/Frameworks/XUL"
           JIT_BIN="$APP_DIR/jb_ptrace_jit"
           EXT_MANIFEST="$APP_DIR/ClaudeCookieExtension/manifest.json"
+          EXT_XPI="$APP_DIR/ClaudeCookieExtension.xpi"
 
           for required_file in \
             "$MAIN_BIN" \
@@ -316,7 +317,8 @@ jobs:
             "$CHROME_MANIFEST" \
             "$XUL_BIN" \
             "$JIT_BIN" \
-            "$EXT_MANIFEST"; do
+            "$EXT_MANIFEST" \
+            "$EXT_XPI"; do
             if [ ! -s "$required_file" ]; then
               echo "FATAL: Missing or empty required artifact: $required_file" >&2
               exit 1
@@ -345,6 +347,11 @@ jobs:
           fi
 
           python3 -m json.tool "$EXT_MANIFEST" >/dev/null
+          if ! unzip -l "$EXT_XPI" | grep -q 'manifest.json'; then
+            echo "FATAL: $EXT_XPI missing manifest.json!" >&2
+            unzip -l "$EXT_XPI" >&2 || true
+            exit 1
+          fi
 
           echo "==> Claude entitlements:"
           CLAUDE_ENTS="$(ldid -e "$MAIN_BIN")"
@@ -415,8 +422,8 @@ jobs:
         if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.upload_release == 'true') }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.2.2' }}
-          name: "Claude16 ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.2.2' }}"
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.2.3' }}
+          name: "Claude16 ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.2.3' }}"
           body: |
             ## Claude for iOS 16.0+
 
