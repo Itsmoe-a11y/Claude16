@@ -981,7 +981,7 @@ final class GeckoBrowserController: NSObject, ObservableObject, AddonMessageDele
         )
     }
 
-    private static func makeHTTPCookie(
+    nonisolated private static func makeHTTPCookie(
         name: String,
         value: String,
         domain: String,
