@@ -10,13 +10,12 @@ struct ContentView: View {
         defaultModelId: ClaudeModelOption.presets[0].id
     )
     @StateObject private var webController = ClaudeWebController()
+    @StateObject private var geckoController = GeckoBrowserController()
     @ObservedObject private var modelCatalog = ModelCatalogStore.shared
     @ObservedObject private var accountStore = ClaudeAccountStore.shared
 
     @AppStorage("app_mode_v2") private var appModeRaw = AppMode.resolveInitialModeRaw()
     @AppStorage("appearance_pref") private var appearanceRaw = AppearancePreference.system.rawValue
-    @AppStorage("web_ua_preset_v2") private var uaPresetRaw = WebUserAgentPreset.safari26.rawValue
-    @AppStorage("web_compat_mode_v1") private var compatModeRaw = WebCompatMode.standard.rawValue
     @AppStorage("show_web_floating_pill") private var showFloatingPill = true
 
     @State private var showingSettings = false
@@ -28,14 +27,6 @@ struct ContentView: View {
 
     private var appearancePref: AppearancePreference {
         AppearancePreference(rawValue: appearanceRaw) ?? .system
-    }
-
-    private var uaPreset: WebUserAgentPreset {
-        WebUserAgentPreset(rawValue: uaPresetRaw) ?? .safari26
-    }
-
-    private var compatMode: WebCompatMode {
-        WebCompatMode(rawValue: compatModeRaw) ?? .standard
     }
 
     var body: some View {
@@ -61,12 +52,8 @@ struct ContentView: View {
                     )
                     .id(AppMode.nativeAPI)
                 case .webBrowser:
-                    ClaudeWebModeView(
-                        controller: webController,
-                        userAgentPreset: uaPreset,
-                        selectedUAPresetRaw: $uaPresetRaw,
-                        compatMode: compatMode,
-                        selectedCompatModeRaw: $compatModeRaw,
+                    GeckoWebModeView(
+                        controller: geckoController,
                         showFloatingPill: showFloatingPill,
                         onOpenSettings: { showingSettings = true },
                         onSwitchToNative: { appModeRaw = AppMode.claudeAccount.rawValue }
@@ -107,6 +94,7 @@ struct ContentView: View {
         .sheet(isPresented: $showingSettings) {
             SettingsView(
                 webController: webController,
+                geckoController: geckoController,
                 accountConversationStore: accountConversationStore
             )
             .preferredColorScheme(appearancePref.colorScheme)

@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.2.0</string>
+	<string>1.2.1</string>
 	<key>CFBundleVersion</key>
-	<string>13</string>
+	<string>14</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>MinimumOSVersion</key>
@@ -41,8 +41,12 @@
 	</dict>
 	<key>NSCameraUsageDescription</key>
 	<string>Allow Claude to take photos to include in conversations.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Allow Claude to use the microphone for voice and web features.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Allow Claude to attach photos and images in conversations.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Allow Claude to save downloaded images to your photo library.</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -75,6 +79,25 @@
 	</array>
 	<key>UIRequiresFullScreen</key>
 	<false/>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneConfigurationName</key>
+					<string>Default Configuration</string>
+					<key>UISceneDelegateClassName</key>
+					<string>$(PRODUCT_MODULE_NAME).SceneDelegate</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
+	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<true/>
 	<key>UIViewControllerBasedStatusBarAppearance</key>
 	<true/>
 </dict>

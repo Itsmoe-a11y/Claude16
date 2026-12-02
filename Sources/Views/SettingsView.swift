@@ -7,8 +7,6 @@ struct SettingsView: View {
 
     @AppStorage("app_mode_v2") private var appModeRaw = AppMode.resolveInitialModeRaw()
     @AppStorage("appearance_pref") private var appearanceRaw = AppearancePreference.system.rawValue
-    @AppStorage("web_ua_preset_v2") private var uaPresetRaw = WebUserAgentPreset.safari26.rawValue
-    @AppStorage("web_compat_mode_v1") private var compatModeRaw = WebCompatMode.standard.rawValue
     @AppStorage("show_web_floating_pill") private var showFloatingPill = true
     @AppStorage("selected_model_id") private var selectedModelId = ClaudeModelOption.presets[0].id
     @AppStorage("selected_account_model_id") private var selectedAccountModelId = ClaudeModelOption.accountAutoModelId
@@ -18,6 +16,7 @@ struct SettingsView: View {
     @AppStorage("enable_sounds") private var enableSounds = true
 
     @ObservedObject var webController: ClaudeWebController
+    @ObservedObject var geckoController: GeckoBrowserController
     @ObservedObject var accountConversationStore: ConversationStore
     @State private var apiKeyInput: String = KeychainStore.loadAPIKey()
     @State private var revealKey = false
@@ -138,49 +137,24 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    HStack {
-                        Text("WebKit Engine")
-                        Spacer()
-                        Text(ClaudeWebController.webKitEngineSummary)
-                            .font(ClaudeFonts.sans(12.5))
-                            .foregroundColor(ClaudeColors.textSecondary)
-                            .multilineTextAlignment(.trailing)
-                    }
-
-                    Picker("Browser Profile", selection: $uaPresetRaw) {
-                        ForEach(WebUserAgentPreset.allCases) { preset in
-                            Text(preset.label).tag(preset.rawValue)
-                        }
-                    }
-                    Picker("Compatibility Mode", selection: $compatModeRaw) {
-                        ForEach(WebCompatMode.allCases) { mode in
-                            Text(mode.label).tag(mode.rawValue)
-                        }
-                    }
                     Toggle("Show Floating Claude Button", isOn: $showFloatingPill)
 
                     Button("Reload claude.ai") {
-                        webController.reload()
+                        geckoController.reload()
                         dismiss()
                     }
 
-                    Button("Flush Script Cache (Keep Login)") {
+                    Button("Clear Browser Cookies & Cache", role: .destructive) {
                         Task {
-                            await webController.clearCacheAndReload()
-                            dismiss()
-                        }
-                    }
-
-                    Button("Clear WebKit Cookies & Cache", role: .destructive) {
-                        Task {
+                            await geckoController.clearWebsiteData()
                             await webController.clearWebsiteData()
                             clearedWebNotice = true
                         }
                     }
                 } header: {
-                    Text("Web Fallback Browser (Advanced)")
+                    Text("Built-in Browser (Firefox 161 Gecko)")
                 } footer: {
-                    Text("Optional WebKit browser mode with iOS 16 compatibility polyfills. Shake your phone anytime to open Settings if the floating button is hidden.")
+                    Text("Runs claude.ai inside the embedded Mozilla Firefox 161 (Gecko) browser engine. Shake your phone anytime to open Settings if the floating button is hidden.")
                 }
 
                 Section {

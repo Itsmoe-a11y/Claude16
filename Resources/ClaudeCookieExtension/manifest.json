@@ -1,0 +1,32 @@
+{
+  "manifest_version": 2,
+  "name": "Claude Cookie Bridge",
+  "version": "1.0.0",
+  "description": "Bridges claude.ai session cookies and User-Agent to Claude16.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "claude-cookie-bridge@dev.moe.claude16"
+    }
+  },
+  "permissions": [
+    "cookies",
+    "tabs",
+    "nativeMessaging",
+    "nativeMessagingFromContent",
+    "geckoViewAddons",
+    "*://*.claude.ai/*",
+    "*://claude.ai/*"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": true
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://*.claude.ai/*", "*://claude.ai/*"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ]
+}

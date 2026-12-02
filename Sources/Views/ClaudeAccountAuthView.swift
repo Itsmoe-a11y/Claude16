@@ -1,6 +1,5 @@
 import SwiftUI
 import UIKit
-import WebKit
 
 /// Native sign-in and session connection flow for `claude.ai` accounts (Free / Pro / Max).
 struct ClaudeAccountAuthView: View {
@@ -297,11 +296,23 @@ struct ClaudeAccountAuthView: View {
 
     private var browserLaunchCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Interactive Browser Sign-In")
-                .font(ClaudeFonts.sans(15, weight: .semibold))
-                .foregroundColor(ClaudeColors.textPrimary)
+            HStack(spacing: 8) {
+                Text("Interactive Browser Sign-In")
+                    .font(ClaudeFonts.sans(15, weight: .semibold))
+                    .foregroundColor(ClaudeColors.textPrimary)
 
-            Text("Sign in with Google, Apple, Email, or SSO inside an isolated browser sheet (\(ClaudeWebController.webKitEngineSummary)). Once login finishes, your session cookie is saved securely and the browser closes automatically.")
+                Spacer()
+
+                Text("Firefox 161 Gecko")
+                    .font(ClaudeFonts.sans(11, weight: .semibold))
+                    .foregroundColor(ClaudeColors.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(ClaudeColors.accent.opacity(0.14))
+                    .clipShape(Capsule())
+            }
+
+            Text("Sign in with Google, Apple, SSO, or Cloudflare Turnstile verification inside the built-in Mozilla Firefox 161 (Gecko) browser. Once login finishes, your session cookie is saved securely and the browser closes automatically.")
                 .font(ClaudeFonts.sans(12.5))
                 .foregroundColor(ClaudeColors.textSecondary)
 
@@ -320,7 +331,7 @@ struct ClaudeAccountAuthView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 11))
             }
 
-            Text("Tip: If the embedded browser struggles on your iOS 16 build, switch back to Session Key or Email Code.")
+            Text("Powered by the embedded Firefox 161 Gecko engine for modern JavaScript, OAuth, and Turnstile compatibility. You can also switch to Email Code or Session Key anytime.")
                 .font(ClaudeFonts.sans(12))
                 .foregroundColor(ClaudeColors.textSecondary)
         }
@@ -395,52 +406,46 @@ struct ClaudeAccountAuthView: View {
     }
 }
 
-/// Interactive `WKWebView` modal that automatically captures HttpOnly `sessionKey` cookies once login succeeds.
+/// Interactive Mozilla Firefox 161 (Gecko) browser modal that captures HttpOnly `sessionKey` cookies once login succeeds.
 struct ClaudeBrowserSignInSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var webController = ClaudeWebController(
+    @StateObject private var geckoController = GeckoBrowserController(
         initialURL: URL(string: "https://claude.ai/login")!
     )
     @ObservedObject private var accountStore = ClaudeAccountStore.shared
 
-    @AppStorage("web_ua_preset_v2") private var uaPresetRaw = WebUserAgentPreset.safari26.rawValue
-    @AppStorage("web_auth_compat_mode_v1") private var compatModeRaw = WebCompatMode.standard.rawValue
-
     let onCapturedSession: () -> Void
 
-    @State private var statusBanner = ClaudeWebController.isBundledCyberKitActive
-        ? "Safari 18 Engine (CyberKit) active. Sign in on claude.ai — session saves automatically."
-        : "Sign in on claude.ai. Claude16 will capture your session automatically."
+    @State private var statusBanner = "Sign in on claude.ai. Claude16 will capture your session automatically."
     @State private var capturedOnce = false
-
-    private var uaPreset: WebUserAgentPreset {
-        WebUserAgentPreset(rawValue: uaPresetRaw) ?? .safari26
-    }
-
-    private var compatMode: WebCompatMode {
-        WebCompatMode(rawValue: compatModeRaw) ?? .standard
-    }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
+                    Text("Firefox 161 Gecko")
+                        .font(ClaudeFonts.sans(11, weight: .semibold))
+                        .foregroundColor(ClaudeColors.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(ClaudeColors.accent.opacity(0.14))
+                        .clipShape(Capsule())
+
                     ProgressView().scaleEffect(0.75)
+
                     Text(statusBanner)
-                        .font(ClaudeFonts.sans(12.5))
+                        .font(ClaudeFonts.sans(12))
                         .foregroundColor(ClaudeColors.textSecondary)
                         .lineLimit(2)
+
                     Spacer()
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(ClaudeColors.surface)
 
-                ClaudeWebViewRepresentable(
-                    controller: webController,
-                    userAgentPreset: uaPreset,
-                    compatMode: compatMode
-                )
+                GeckoBrowserRepresentable(controller: geckoController)
+                    .ignoresSafeArea(edges: .bottom)
             }
             .navigationTitle("Sign in to claude.ai")
             .navigationBarTitleDisplayMode(.inline)
@@ -455,17 +460,21 @@ struct ClaudeBrowserSignInSheet: View {
                             Task { await pollCookiesOnce(manual: true) }
                         }
                         Button("Reload Login Page") {
-                            webController.reload()
+                            geckoController.reload()
+                        }
+                        Button {
+                            geckoController.toggleDesktopMode()
+                        } label: {
+                            Label(
+                                geckoController.isDesktopMode ? "Use Mobile Profile" : "Use Desktop Profile",
+                                systemImage: geckoController.isDesktopMode ? "iphone" : "desktopcomputer"
+                            )
                         }
                         Divider()
-                        Picker("Profile", selection: $uaPresetRaw) {
-                            ForEach(WebUserAgentPreset.allCases) { p in
-                                Text(p.label).tag(p.rawValue)
-                            }
-                        }
-                        Picker("Compatibility", selection: $compatModeRaw) {
-                            ForEach(WebCompatMode.allCases) { m in
-                                Text(m.label).tag(m.rawValue)
+                        Button("Clear Browser Data", role: .destructive) {
+                            Task {
+                                await geckoController.clearWebsiteData()
+                                statusBanner = "Browser data cleared. Sign in on claude.ai."
                             }
                         }
                     } label: {
@@ -480,13 +489,22 @@ struct ClaudeBrowserSignInSheet: View {
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
                 }
             }
+            .sheet(item: $geckoController.popupController) { popup in
+                GeckoPopupSheetView(popup: popup) {
+                    geckoController.closePopup()
+                }
+            }
         }
     }
 
     private func pollCookiesOnce(manual: Bool) async {
         guard !capturedOnce else { return }
         do {
-            let captured = try await accountStore.captureFromWKCookieStore(userAgent: uaPreset.userAgentString)
+            let extracted = await geckoController.extractClaudeCookies()
+            let captured = try await accountStore.captureFromCookies(
+                extracted.cookies,
+                userAgent: extracted.userAgent ?? geckoController.effectiveUserAgent
+            )
             if captured {
                 capturedOnce = true
                 statusBanner = "Session captured! Loading native workspace..."

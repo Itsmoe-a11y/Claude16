@@ -20,7 +20,7 @@ enum AppMode: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .claudeAccount: return "Native SwiftUI client using your claude.ai Free, Pro, or Max account"
         case .nativeAPI: return "Direct Anthropic Messages API using an Anthropic API key"
-        case .webBrowser: return "Legacy WebKit browser view of claude.ai"
+        case .webBrowser: return "Mozilla Firefox 161 (Gecko) embedded browser for claude.ai"
         }
     }
 

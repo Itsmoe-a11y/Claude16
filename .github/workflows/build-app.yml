@@ -13,16 +13,11 @@ on:
         required: false
         type: boolean
         default: true
-      bundle_cyberkit:
-        description: 'Embed Safari 18 WebKit (CyberKit) into Claude16'
-        required: false
-        type: boolean
-        default: true
       release_tag:
-        description: 'Release Tag (defaults to v1.2.0)'
+        description: 'Release Tag (defaults to v1.2.1)'
         required: false
         type: string
-        default: 'v1.2.0'
+        default: 'v1.2.1'
 
 permissions:
   contents: write
@@ -30,18 +25,21 @@ permissions:
 jobs:
   build_app:
     name: Build Claude iOS 16 App
-    runs-on: macos-latest
+    runs-on: macos-26
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Select Xcode 26.6
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '26.6'
+
       - name: Cache Homebrew
         uses: actions/cache@v4
         with:
-          path: |
-            ~/Library/Caches/Homebrew
-            /usr/local/Homebrew
-          key: brew-tools-${{ runner.os }}-xcodegen-ldid-v1
+          path: ~/Library/Caches/Homebrew
+          key: brew-tools-${{ runner.os }}-xcodegen-ldid-v2
           restore-keys: |
             brew-tools-${{ runner.os }}-
 
@@ -274,85 +272,139 @@ jobs:
           subprocess.run([jsc, parse_check_path], check=True)
           PYEOF
 
-      - name: Cache CyberKit Safari 18 WebKit Package
-        if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.bundle_cyberkit == 'true' }}
-        id: cache_cyberkit
+      - name: Cache Reynard Gecko Engine Binary
         uses: actions/cache@v4
         with:
-          path: /tmp/cyberkit
-          key: cyberkit-v0.0.9-nightly.01-ios16-v1
+          path: build/cache/Reynard-0.23.3-Jailbroken.ipa
+          key: gecko-engine-reynard-0.23.3
 
-      - name: Download CyberKit Safari 18 WebKit (iOS 16)
-        if: ${{ (github.event_name != 'workflow_dispatch' || github.event.inputs.bundle_cyberkit == 'true') && steps.cache_cyberkit.outputs.cache-hit != 'true' }}
+      - name: Prepare Gecko Runtime Distribution
         run: |
-          mkdir -p /tmp/cyberkit
-          curl -fsSL -o /tmp/cyberkit/MobileMiniBrowser16.tipa \
-            "https://github.com/CyberKitGroup/CyberKit/releases/download/v0.0.9-nightly.01/com.matthewbenedict.mobileminibrowser16_0.0.9-nightly.01.tipa"
-          ls -lh /tmp/cyberkit/MobileMiniBrowser16.tipa
+          ./tools/prepare-gecko.sh
 
       - name: Compile and Package Claude16
         run: |
-          if [ "${{ github.event_name != 'workflow_dispatch' || github.event.inputs.bundle_cyberkit == 'true' }}" = "true" ]; then
-            CYBERKIT_TIPA_PATH=/tmp/cyberkit/MobileMiniBrowser16.tipa ./tools/build-app.sh "$GITHUB_WORKSPACE"
-          else
-            ./tools/build-app.sh "$GITHUB_WORKSPACE"
-          fi
+          ./tools/build-app.sh "$GITHUB_WORKSPACE/dist"
 
-      - name: Verify IPA Structure & Entitlements
+      - name: Verify IPA & TIPA Structure & Entitlements
         run: |
-          ls -lh "$GITHUB_WORKSPACE/Claude16.ipa" "$GITHUB_WORKSPACE/Claude16.tipa"
-          rm -rf /tmp/verify && mkdir -p /tmp/verify
-          unzip -q "$GITHUB_WORKSPACE/Claude16.ipa" -d /tmp/verify
-          ldid -e /tmp/verify/Payload/Claude.app/Claude
-          if ! ldid -e /tmp/verify/Payload/Claude.app/Claude | grep -q "application-identifier"; then
-            echo "FATAL: application-identifier missing from final binary!" >&2
+          ls -lh "$GITHUB_WORKSPACE/dist/Claude16.ipa" "$GITHUB_WORKSPACE/dist/Claude16.tipa"
+          unzip -tqq "$GITHUB_WORKSPACE/dist/Claude16.ipa"
+          unzip -tqq "$GITHUB_WORKSPACE/dist/Claude16.tipa"
+          rm -rf /tmp/verify
+          mkdir -p /tmp/verify
+          unzip -q "$GITHUB_WORKSPACE/dist/Claude16.tipa" -d /tmp/verify
+
+          APP_DIR="/tmp/verify/Payload/Claude.app"
+          MAIN_BIN="$APP_DIR/Claude"
+          HELPER_BIN="$APP_DIR/PlugIns/Reynard Helper.appex/Reynard Helper"
+          GECKOVIEW_BIN="$APP_DIR/Frameworks/GeckoView.framework/GeckoView"
+          OMNI_JA="$APP_DIR/Frameworks/GeckoView.framework/Frameworks/omni.ja"
+          XUL_BIN="$APP_DIR/Frameworks/XUL"
+          JIT_BIN="$APP_DIR/jb_ptrace_jit"
+          EXT_MANIFEST="$APP_DIR/ClaudeCookieExtension/manifest.json"
+
+          for required_file in \
+            "$MAIN_BIN" \
+            "$HELPER_BIN" \
+            "$GECKOVIEW_BIN" \
+            "$OMNI_JA" \
+            "$XUL_BIN" \
+            "$JIT_BIN" \
+            "$EXT_MANIFEST"; do
+            if [ ! -s "$required_file" ]; then
+              echo "FATAL: Missing or empty required artifact: $required_file" >&2
+              exit 1
+            fi
+          done
+
+          for arch_bin in "$MAIN_BIN" "$HELPER_BIN" "$GECKOVIEW_BIN" "$XUL_BIN" "$JIT_BIN"; do
+            archs="$(lipo -archs "$arch_bin")"
+            echo "Arch ($arch_bin): $archs"
+            if ! echo "$archs" | grep -qw "arm64"; then
+              echo "FATAL: $arch_bin is not arm64 ($archs)" >&2
+              exit 1
+            fi
+          done
+
+          if ! otool -l "$MAIN_BIN" | grep -A4 "LC_BUILD_VERSION" | grep -q "minos 16.0"; then
+            echo "FATAL: $MAIN_BIN minos 16.0 not found!" >&2
+            otool -l "$MAIN_BIN" | grep -A6 "LC_BUILD_VERSION" || true
             exit 1
           fi
-          if [ "${{ github.event_name != 'workflow_dispatch' || github.event.inputs.bundle_cyberkit == 'true' }}" = "true" ]; then
-            otool -L /tmp/verify/Payload/Claude.app/Claude
-            if ! otool -L /tmp/verify/Payload/Claude.app/Claude | grep -q "@rpath/WebKit.framework/WebKit"; then
-              echo "FATAL: Bundled CyberKit @rpath/WebKit.framework/WebKit not linked!" >&2
-              exit 1
-            fi
-            if [ ! -f /tmp/verify/Payload/Claude.app/Frameworks/WebKit.framework/WebKit ]; then
-              echo "FATAL: Bundled CyberKit WebKit.framework missing!" >&2
-              exit 1
-            fi
-            if ! ldid -e /tmp/verify/Payload/Claude.app/Claude | grep -q "platform-application"; then
-              echo "FATAL: CyberKit platform-application entitlement missing!" >&2
-              exit 1
-            fi
+
+          if find "$APP_DIR/Frameworks" -maxdepth 2 -name "libswift*.dylib" | grep -q .; then
+            echo "FATAL: Unexpected libswift*.dylib found inside Frameworks/" >&2
+            find "$APP_DIR/Frameworks" -maxdepth 2 -name "libswift*.dylib" >&2
+            exit 1
           fi
-          echo "SUCCESS: Claude16 binary verified for iOS 16.0."
+
+          python3 -m json.tool "$EXT_MANIFEST" >/dev/null
+
+          echo "==> Claude entitlements:"
+          CLAUDE_ENTS="$(ldid -e "$MAIN_BIN")"
+          echo "$CLAUDE_ENTS"
+          for key in \
+            "dev.moe.claude16" \
+            "platform-application" \
+            "com.apple.private.persona-mgmt" \
+            "com.apple.private.security.no-sandbox"; do
+            if ! echo "$CLAUDE_ENTS" | grep -q "$key"; then
+              echo "FATAL: Missing entitlement '$key' on Claude binary!" >&2
+              exit 1
+            fi
+          done
+
+          echo "==> Reynard Helper entitlements:"
+          HELPER_ENTS="$(ldid -e "$HELPER_BIN")"
+          echo "$HELPER_ENTS"
+          for key in "dev.moe.claude16.Helper" "get-task-allow" "platform-application"; do
+            if ! echo "$HELPER_ENTS" | grep -q "$key"; then
+              echo "FATAL: Missing entitlement '$key' on Reynard Helper!" >&2
+              exit 1
+            fi
+          done
+
+          echo "==> jb_ptrace_jit entitlements:"
+          JIT_ENTS="$(ldid -e "$JIT_BIN")"
+          echo "$JIT_ENTS"
+          for key in "platform-application" "com.apple.private.security.no-sandbox"; do
+            if ! echo "$JIT_ENTS" | grep -q "$key"; then
+              echo "FATAL: Missing entitlement '$key' on jb_ptrace_jit!" >&2
+              exit 1
+            fi
+          done
+
+          echo "SUCCESS: Claude16 Gecko package verified for iOS 16.0."
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Claude16-Packages
           path: |
-            Claude16.ipa
-            Claude16.tipa
+            dist/Claude16.ipa
+            dist/Claude16.tipa
           if-no-files-found: error
 
       - name: Publish GitHub Release
         if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.upload_release == 'true') }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.2.0' }}
-          name: "Claude16 ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.2.0' }}"
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.2.1' }}
+          name: "Claude16 ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.2.1' }}"
           body: |
             ## Claude for iOS 16.0+
 
-            Native iOS 16.0+ Claude client with **embedded Safari 18 WebKit (CyberKit)** for **TrollStore** and jailbroken devices.
+            Native iOS 16.0+ Claude client with an embedded **Mozilla Firefox 161 (Gecko)** browser engine (`FIREFOX_161_0_RELEASE`, compiled with `--disable-jemalloc` from Reynard `0.23.3`), built for **TrollStore** and jailbroken devices.
 
             ### Features:
-            - **Bundled Safari 18 WebKit (CyberKit `safari-7619.1.26.31`)**: Replaces iOS 16.0's crashing/outdated system `WKWebView` inside `Claude16` so Browser Sign-In and Web mode run natively on a modern Safari 18 engine.
+            - **Embedded Mozilla Firefox 161 (Gecko) Browser**: Runs `claude.ai` inside `GeckoView` + `Reynard Helper.appex` with `ClaudeCookieExtension` and `jb_ptrace_jit` support for modern JavaScript, OAuth, and Turnstile compatibility on iOS 16.0.
             - **Native Claude.ai Account Mode** (Default): Full SwiftUI client connected directly to `claude.ai/api`—synced cloud conversations, Extended Thinking, photo/file uploads, and multi-org support.
-            - **3 Sign-In Options**: Interactive Safari 18 Browser Sign-In (auto-captures `sessionKey`), Email Code, or Session Key import.
-            - **Native API Key Mode**: Direct Anthropic Messages API (`console.anthropic.com`) client with local encrypted chat storage.
+            - **3 Sign-In Options**: Native Email Code (`send_magic_link` / `verify_magic_link`), Interactive Firefox 161 Gecko Browser sign-in (auto-captures `sessionKey`), or Safari / `sessionKey` cookie import.
+            - **Native API Key Mode**: Direct Anthropic Messages API (`console.anthropic.com`) client with local encrypted chat storage and live model syncing.
           files: |
-            Claude16.ipa
-            Claude16.tipa
+            dist/Claude16.ipa
+            dist/Claude16.tipa
           draft: false
           prerelease: false
         env:

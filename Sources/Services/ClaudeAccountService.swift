@@ -926,20 +926,14 @@ final class ClaudeAccountStore: ObservableObject {
         try await validateAndLoadAccount()
     }
 
-    /// Reads `WKWebsiteDataStore.default().httpCookieStore` (including HttpOnly `sessionKey`) after interactive sign-in.
-    func captureFromWKCookieStore(userAgent: String?) async throws -> Bool {
-        let allCookies: [HTTPCookie] = await withCheckedContinuation { continuation in
-            WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
-                continuation.resume(returning: cookies)
-            }
-        }
-
+    /// Captures an authenticated `claude.ai` session from harvested cookies and loads the account.
+    func captureFromCookies(_ allCookies: [HTTPCookie], userAgent: String?) async throws -> Bool {
         let claudeCookies = allCookies.filter { $0.domain.lowercased().contains("claude.ai") }
         guard let sessionCookie = claudeCookies.first(where: { $0.name == "sessionKey" && !$0.value.isEmpty }) else {
             return false
         }
 
-        if let userAgent {
+        if let userAgent, !userAgent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             ClaudeAccountService.shared.setActiveUserAgent(userAgent)
         }
         let merged = ClaudeAccountService.mergeCookieHeader("", with: claudeCookies)
@@ -952,6 +946,16 @@ final class ClaudeAccountStore: ObservableObject {
 
         try await validateAndLoadAccount()
         return true
+    }
+
+    /// Reads `WKWebsiteDataStore.default().httpCookieStore` (including HttpOnly `sessionKey`) after interactive sign-in.
+    func captureFromWKCookieStore(userAgent: String?) async throws -> Bool {
+        let allCookies: [HTTPCookie] = await withCheckedContinuation { continuation in
+            WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
+                continuation.resume(returning: cookies)
+            }
+        }
+        return try await captureFromCookies(allCookies, userAgent: userAgent)
     }
 
     func validateAndLoadAccount() async throws {

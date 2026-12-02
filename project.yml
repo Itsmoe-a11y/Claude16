@@ -5,17 +5,87 @@ options:
     iOS: "16.0"
 settings:
   base:
-    PRODUCT_NAME: Claude
     TARGETED_DEVICE_FAMILY: "1,2"
-    SWIFT_VERSION: "5.9"
     IPHONEOS_DEPLOYMENT_TARGET: "16.0"
     CODE_SIGNING_ALLOWED: "NO"
     CODE_SIGNING_REQUIRED: "NO"
     CODE_SIGN_IDENTITY: ""
     AD_HOC_CODE_SIGNING_ALLOWED: "YES"
-    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-    ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+    ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES: NO
+    GECKO_EXTRA_LDFLAGS: ""
 targets:
+  GeckoView:
+    type: framework
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Vendor/GeckoView
+        excludes:
+          - Info.plist
+          - Headers/nsError.h
+          - Headers/mozilla-config.h
+        headerVisibility: public
+      - path: Vendor/GeckoView/Headers/nsError.h
+        headerVisibility: project
+      - path: Vendor/GeckoView/Headers/mozilla-config.h
+        headerVisibility: project
+    dependencies:
+      - sdk: Security.framework
+    settings:
+      base:
+        PRODUCT_NAME: GeckoView
+        PRODUCT_BUNDLE_IDENTIFIER: dev.moe.claude16.GeckoView
+        INFOPLIST_FILE: Vendor/GeckoView/Info.plist
+        SWIFT_VERSION: "5.0"
+        DEFINES_MODULE: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        CLANG_CXX_LANGUAGE_STANDARD: "gnu++20"
+        CLANG_CXX_LIBRARY: libc++
+        CLANG_ENABLE_MODULES: YES
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/Vendor/GeckoView/Headers"
+          - "$(SRCROOT)/Vendor/GeckoView/Bridge"
+          - "$(SRCROOT)/Vendor/GeckoView/Runtime"
+          - "$(SRCROOT)/Vendor/GeckoView/Support"
+          - "$(SRCROOT)/Vendor/GeckoView/View"
+        OTHER_LDFLAGS: "$(inherited) \"$(SRCROOT)/build/GeckoDist/bin/XUL\" $(GECKO_EXTRA_LDFLAGS)"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "@loader_path/Frameworks"
+          - "@loader_path/.."
+
+  "Reynard Helper":
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Vendor/GeckoHelper
+        excludes:
+          - Info.plist
+    dependencies:
+      - target: GeckoView
+        embed: false
+    settings:
+      base:
+        PRODUCT_NAME: "Reynard Helper"
+        PRODUCT_BUNDLE_IDENTIFIER: dev.moe.claude16.Helper
+        INFOPLIST_FILE: Vendor/GeckoHelper/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Resources/gecko_helper_entitlements.plist
+        SWIFT_VERSION: "5.0"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        CLANG_ENABLE_MODULES: YES
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "$(SRCROOT)/build/GeckoDist/bin/XUL"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../../Frameworks"
+          - "@loader_path/../../Frameworks"
+          - "@executable_path/Frameworks"
+          - "@loader_path/Frameworks"
+
   Claude:
     type: application
     platform: iOS
@@ -25,11 +95,29 @@ targets:
       - path: Resources/Assets.xcassets
       - path: Resources/Fonts
       - path: Resources/Sounds
+      - path: Resources/ClaudeCookieExtension
+        type: folder
+    dependencies:
+      - target: GeckoView
+        embed: true
+      - target: "Reynard Helper"
+        embed: true
     settings:
       base:
+        PRODUCT_NAME: Claude
         INFOPLIST_FILE: Resources/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: dev.moe.claude16
-        CODE_SIGN_ENTITLEMENTS: Resources/entitlements.plist
+        CODE_SIGN_ENTITLEMENTS: Resources/gecko_app_entitlements.plist
+        SWIFT_VERSION: "5.9"
+        CLANG_ENABLE_MODULES: YES
+        ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+        ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "$(SRCROOT)/build/GeckoDist/bin/XUL"
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/Frameworks"
+          - "@loader_path/Frameworks"
