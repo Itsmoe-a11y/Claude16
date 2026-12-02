@@ -84,7 +84,19 @@ final class ClaudeGeckoJITCoordinator {
 }
 
 ClaudeGeckoJITCoordinator.shared.start()
+let geckoMajorVersion = GeckoRuntime.version
+    .split(whereSeparator: { !$0.isNumber })
+    .first
+    .map(String.init) ?? "161"
+let defaultMobileUserAgent = "Mozilla/5.0 (Android 15; Mobile; rv:\(geckoMajorVersion).0) Gecko/\(geckoMajorVersion).0 Firefox/\(geckoMajorVersion).0"
+
 GeckoRuntime.setDefaultPrefs([
-    "xpinstall.signatures.required": false
+    "xpinstall.signatures.required": false,
+    "general.useragent.override": defaultMobileUserAgent,
+    "general.platform.override": "Linux armv81",
+    "general.appversion.override": "5.0 (Android 15)",
+    "general.oscpu.override": "Linux armv81",
+    "privacy.resistFingerprinting": false,
+    "dom.webdriver.enabled": false
 ])
 GeckoRuntime.main(argc: CommandLine.argc, argv: CommandLine.unsafeArgv)

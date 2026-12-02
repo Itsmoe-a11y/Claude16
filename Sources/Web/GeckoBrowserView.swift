@@ -228,15 +228,14 @@ final class GeckoBrowserController: NSObject, ObservableObject, AddonMessageDele
     private static let inAppSchemes: Set<String> = [
         "http", "https", "about", "blob", "data", "javascript", "moz-extension"
     ]
-    private static let desktopWebsiteMode = WebsiteModeSetting(
-        userAgentOverride: nil,
-        platformOverride: nil,
-        appVersionOverride: nil,
-        oscpuOverride: nil,
-        buildIDOverride: nil,
-        userAgentMode: 1,
-        viewportMode: 1
-    )
+    private struct BrowserIdentity {
+        let userAgent: String
+        let platform: String
+        let appVersion: String
+        let oscpu: String
+        let userAgentMode: Int
+        let viewportMode: Int
+    }
 
     private static var isAddonInstalled = false
     private static var hasAttemptedAddonInstall = false
@@ -265,13 +264,67 @@ final class GeckoBrowserController: NSObject, ObservableObject, AddonMessageDele
     static var geckoMajorVersion: String {
         let raw = GeckoRuntime.version.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return "161" }
-        return raw.split(separator: ".").first.map(String.init) ?? raw
+        return raw.split(whereSeparator: { !$0.isNumber }).first.map(String.init) ?? raw
+    }
+
+    private static func browserIdentity(desktop: Bool) -> BrowserIdentity {
+        let ver = geckoMajorVersion
+        if desktop {
+            return BrowserIdentity(
+                userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:\(ver).0) Gecko/20100101 Firefox/\(ver).0",
+                platform: "MacIntel",
+                appVersion: "5.0 (Macintosh)",
+                oscpu: "Intel Mac OS X 10.15",
+                userAgentMode: 1,
+                viewportMode: 1
+            )
+        }
+        return BrowserIdentity(
+            userAgent: "Mozilla/5.0 (Android 15; Mobile; rv:\(ver).0) Gecko/\(ver).0 Firefox/\(ver).0",
+            platform: "Linux armv81",
+            appVersion: "5.0 (Android 15)",
+            oscpu: "Linux armv81",
+            userAgentMode: 0,
+            viewportMode: 0
+        )
+    }
+
+    private static func sessionSettings(
+        desktop: Bool,
+        pageZoom: PageZoomSetting = .default,
+        language: LanguageSetting = .default
+    ) -> GeckoSessionSettings {
+        let identity = browserIdentity(desktop: desktop)
+        let websiteMode = WebsiteModeSetting(
+            userAgentOverride: identity.userAgent,
+            platformOverride: identity.platform,
+            appVersionOverride: identity.appVersion,
+            oscpuOverride: identity.oscpu,
+            buildIDOverride: nil,
+            userAgentMode: identity.userAgentMode,
+            viewportMode: identity.viewportMode
+        )
+        return GeckoSessionSettings(
+            websiteMode: websiteMode,
+            pageZoom: pageZoom,
+            language: language
+        )
+    }
+
+    private static func applyRuntimeBrowserIdentity(desktop: Bool) {
+        let identity = browserIdentity(desktop: desktop)
+        GeckoRuntime.setDefaultPrefs([
+            "general.useragent.override": identity.userAgent,
+            "general.platform.override": identity.platform,
+            "general.appversion.override": identity.appVersion,
+            "general.oscpu.override": identity.oscpu
+        ])
     }
 
     init(initialURL: URL = URL(string: "https://claude.ai")!) {
         self.initialURL = initialURL
         self.effectiveUserAgent = Self.defaultUserAgent(desktop: false)
-        self.sessionBox = SessionHolder(session: GeckoSession(settings: .default))
+        self.sessionBox = SessionHolder(session: GeckoSession(settings: Self.sessionSettings(desktop: false)))
         super.init()
         self.currentURL = initialURL
     }
@@ -423,13 +476,21 @@ final class GeckoBrowserController: NSObject, ObservableObject, AddonMessageDele
 
     func toggleDesktopMode() {
         isDesktopMode.toggle()
-        let websiteMode: WebsiteModeSetting = isDesktopMode ? Self.desktopWebsiteMode : .mobile
-        let updated = GeckoSessionSettings(
-            websiteMode: websiteMode,
+        Self.applyRuntimeBrowserIdentity(desktop: isDesktopMode)
+        let updated = Self.sessionSettings(
+            desktop: isDesktopMode,
             pageZoom: session.settings.pageZoom,
             language: session.settings.language
         )
         session.updateSettings(updated)
+        if let popup = popupController {
+            let popupUpdated = Self.sessionSettings(
+                desktop: isDesktopMode,
+                pageZoom: popup.session.settings.pageZoom,
+                language: popup.session.settings.language
+            )
+            popup.session.updateSettings(popupUpdated)
+        }
         capturedUserAgent = nil
         effectiveUserAgent = Self.defaultUserAgent(desktop: isDesktopMode)
 
@@ -580,7 +641,11 @@ final class GeckoBrowserController: NSObject, ObservableObject, AddonMessageDele
             existingPopup.session.close()
         }
 
-        let child = GeckoSession(settings: parentSession.settings)
+        let child = GeckoSession(settings: Self.sessionSettings(
+            desktop: isDesktopMode,
+            pageZoom: parentSession.settings.pageZoom,
+            language: parentSession.settings.language
+        ))
         attachDelegates(to: child)
         child.open(windowId: windowId)
         child.setActive(true)
@@ -924,12 +989,7 @@ final class GeckoBrowserController: NSObject, ObservableObject, AddonMessageDele
     // MARK: - Helpers
 
     private static func defaultUserAgent(desktop: Bool) -> String {
-        let ver = geckoMajorVersion
-        if desktop {
-            return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:\(ver).0) Gecko/20100101 Firefox/\(ver).0"
-        }
-        let osVer = UIDevice.current.systemVersion.replacingOccurrences(of: ".", with: "_")
-        return "Mozilla/5.0 (iPhone; CPU iPhone OS \(osVer) like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/\(ver).0 Mobile/15E148 Safari/605.1.15"
+        browserIdentity(desktop: desktop).userAgent
     }
 
     private static func describeLoadError(_ error: WebRequestError) -> String {
