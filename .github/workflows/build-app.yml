@@ -14,10 +14,10 @@ on:
         type: boolean
         default: true
       release_tag:
-        description: 'Release Tag (defaults to v1.2.1)'
+        description: 'Release Tag (defaults to v1.2.2)'
         required: false
         type: string
-        default: 'v1.2.1'
+        default: 'v1.2.2'
 
 permissions:
   contents: write
@@ -45,7 +45,7 @@ jobs:
 
       - name: Install Build Toolchain
         run: |
-          brew install xcodegen ldid
+          brew install xcodegen ldid pkg-config libplist openssl@3
 
       - name: Show Xcode & SDK Info
         run: |
@@ -380,7 +380,27 @@ jobs:
             fi
           done
 
-          echo "SUCCESS: Claude16 Gecko package verified for iOS 16.0."
+          for unused_cli in certutil pk12util pingsender plugin-container xpcshell; do
+            if [ -e "$RUNTIME_DIR/$unused_cli" ]; then
+              echo "FATAL: Unused CLI executable still present: $RUNTIME_DIR/$unused_cli" >&2
+              exit 1
+            fi
+          done
+
+          echo "==> Simulating TrollStore opa334/ldid -s bundle re-signing..."
+          rm -rf /tmp/opa-ldid /tmp/verify_opa
+          git clone --depth 1 https://github.com/opa334/ldid /tmp/opa-ldid
+          PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig:$(brew --prefix libplist)/lib/pkgconfig:${PKG_CONFIG_PATH:-}" \
+            make -C /tmp/opa-ldid -j4
+          mkdir -p /tmp/verify_opa/Payload
+          cp -R "$APP_DIR" /tmp/verify_opa/Payload/Claude.app
+          /tmp/opa-ldid/ldid -S"$GITHUB_WORKSPACE/Resources/gecko_helper_entitlements.plist" \
+            "/tmp/verify_opa/Payload/Claude.app/PlugIns/Reynard Helper.appex/Reynard Helper"
+          /tmp/opa-ldid/ldid -S"$GITHUB_WORKSPACE/Resources/gecko_app_entitlements.plist" \
+            "/tmp/verify_opa/Payload/Claude.app/Claude"
+          /tmp/opa-ldid/ldid -s "/tmp/verify_opa/Payload/Claude.app"
+
+          echo "SUCCESS: Claude16 Gecko package & TrollStore opa334/ldid -s verified for iOS 16.0."
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
@@ -395,8 +415,8 @@ jobs:
         if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.upload_release == 'true') }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.2.1' }}
-          name: "Claude16 ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.2.1' }}"
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.2.2' }}
+          name: "Claude16 ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.release_tag || 'v1.2.2' }}"
           body: |
             ## Claude for iOS 16.0+
 

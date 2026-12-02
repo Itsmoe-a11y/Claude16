@@ -250,21 +250,21 @@ xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -Os \
     -o "$STAGE_APP/jb_ptrace_jit"
 chmod 0755 "$STAGE_APP/jb_ptrace_jit"
 
-echo "==> Signing binaries and extensions with ldid..."
+echo "==> Signing binaries and extensions (Apple codesign on prebuilt XUL/dylibs, ldid on app/helper/JIT)..."
 ldid -S"$ROOT_DIR/Resources/ptrace_jit_entitlements.plist" "$STAGE_APP/jb_ptrace_jit"
 
 chmod 0755 "$STAGE_APP/Frameworks/XUL"
-ldid -S "$STAGE_APP/Frameworks/XUL"
+/usr/bin/codesign --force --sign - --preserve-metadata=identifier,entitlements "$STAGE_APP/Frameworks/XUL"
 
 for dylib in "$STAGE_APP/Frameworks/"*.dylib; do
     [ -e "$dylib" ] || continue
     chmod 0755 "$dylib"
-    ldid -S "$dylib"
+    /usr/bin/codesign --force --sign - --preserve-metadata=identifier,entitlements "$dylib"
 done
 
 while IFS= read -r -d '' rt_dylib; do
     chmod 0755 "$rt_dylib"
-    ldid -S "$rt_dylib"
+    /usr/bin/codesign --force --sign - --preserve-metadata=identifier,entitlements "$rt_dylib"
 done < <(find "$RUNTIME_DEST" -type f -name "*.dylib" -print0)
 
 chmod 0755 "$STAGE_APP/Frameworks/GeckoView.framework/GeckoView"

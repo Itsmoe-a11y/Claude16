@@ -71,7 +71,19 @@ runtime_dir = os.path.join(dist_dir, "runtime")
 def should_skip_name(name: str) -> bool:
     if name.startswith("libswift") and name.endswith(".dylib"):
         return True
-    if name in {"_CodeSignature", "CodeResources", "xpcshell"}:
+    if name in {
+        "_CodeSignature",
+        "CodeResources",
+        ".lldbinit",
+        ".mkdir.done",
+        ".purgecaches",
+        "certutil",
+        "pk12util",
+        "pingsender",
+        "plugin-container",
+        "xpcshell",
+        "dependentlibs.list.gtest",
+    }:
         return True
     if name.endswith(".dSYM") or name.startswith("Test"):
         return True
